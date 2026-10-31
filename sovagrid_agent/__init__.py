@@ -3,4 +3,4 @@
 # Additional author attribution terms: see ATTRIBUTION.md.
 """SovaGrid Linux monitoring agent."""
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
