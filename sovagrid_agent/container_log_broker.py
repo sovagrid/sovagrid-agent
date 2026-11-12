@@ -1,6 +1,5 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jigokuraku01
-# Additional author attribution terms: see ATTRIBUTION.md.
 """Restricted Engine log read used only by the root service socket broker.
 
 The Engine socket is powerful. This module makes fixed GET requests for one

@@ -1,6 +1,5 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jigokuraku01
-# Additional author attribution terms: see ATTRIBUTION.md.
 """Socket-activated PTY creator running as the isolated shell user.
 
 The broker only creates a shell as sovagrid-shell and passes its PTY master

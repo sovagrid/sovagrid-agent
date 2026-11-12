@@ -1,6 +1,5 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jigokuraku01
-# Additional author attribution terms: see ATTRIBUTION.md.
 """Default-off root contract for exact Docker container lifecycle actions.
 
 Only the already PID-bound service broker may call this module. A Hub route

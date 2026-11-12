@@ -1,6 +1,5 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jigokuraku01
-# Additional author attribution terms: see ATTRIBUTION.md.
 """Bounded binary transfers confined to Agent's explicitly allowed file roots.
 
 Uploads exist only in this process's bounded memory until an atomic commit.

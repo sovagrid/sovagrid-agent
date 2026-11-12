@@ -1,6 +1,5 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jigokuraku01
-# Additional author attribution terms: see ATTRIBUTION.md.
 """Fail-closed Agent-side guard for an external-Agent update trial.
 
 The root updater owns the server socket and trial epoch. A systemd drop-in

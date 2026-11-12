@@ -1,6 +1,5 @@
-# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jigokuraku01
-# Additional author attribution terms: see ATTRIBUTION.md.
 """Opt-in, root-only collector for bounded Docker/Podman read-only inventory.
 
 Only fixed GET endpoints are requested on local Unix sockets. The raw Engine
