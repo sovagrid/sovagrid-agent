@@ -15,6 +15,7 @@ import time
 from .agent import (AgentQuiescence, AgentQuiescenceServer, HubClient,
                     load_config, read_token, run_once)
 from .terminal import terminal_loop
+from .terminal_policy import terminal_poll_allowed
 from .files import file_loop
 from .checks import CheckWorkers
 from .trial_gate import from_environment as external_trial_gate_from_environment
@@ -63,7 +64,7 @@ def _run(args, *, trial_mode: bool = False, gate=None) -> None:
             return
         # Build the normal worker objects while all dispatch remains off.
         # Their constructors do not claim Hub jobs or run network checks.
-        if normal_config.get("allow_remote_commands", False) and normal_config.get("allow_interactive_terminal", False):
+        if terminal_poll_allowed(normal_config):
             if os.geteuid() == 0:
                 raise PermissionError("Terminal poller must not run as root")
             prepared_threads.append(threading.Thread(

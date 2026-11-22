@@ -24,6 +24,7 @@ import uuid
 
 from .service_broker import parse_policy
 from .service_control import LOCAL_SOCKET_PATH, protected_mutation_unit, unique_pairs
+from .terminal_policy import validate_terminal_permission_mode
 
 
 PROFILES = {
@@ -113,9 +114,13 @@ def _local_agent_config(raw: bytes) -> bytes:
         raise SetupError("LOCAL_CONFIG_CHANGED") from exc
     required = {"hub_url", "server_id", "token_file", "ca_file", "interval_seconds",
                 "allow_remote_commands", "allow_interactive_terminal", "allow_file_manager"}
-    optional = {"terminal_socket", "file_roots", "service_socket"}
+    optional = {"terminal_socket", "terminal_permission_mode", "file_roots", "service_socket"}
     if not isinstance(value, dict) or not required <= set(value) or set(value) - required - optional:
         raise SetupError("LOCAL_CONFIG_CHANGED")
+    try:
+        validate_terminal_permission_mode(value)
+    except ValueError as exc:
+        raise SetupError("LOCAL_CONFIG_CHANGED") from exc
     try:
         valid_id = str(uuid.UUID(value["server_id"])) == value["server_id"]
     except (ValueError, TypeError, AttributeError):

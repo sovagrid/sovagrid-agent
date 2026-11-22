@@ -4,6 +4,7 @@
 
 import array
 import base64
+import json
 import os
 import re
 import select
@@ -15,7 +16,7 @@ import time
 import unittest
 from unittest import mock
 
-from sovagrid_agent.terminal import _control_loop, _decoded, _encoded
+from sovagrid_agent.terminal import _control_loop, _decoded, _encoded, terminal_loop
 from sovagrid_agent.terminal_broker import (LOCAL_SOCKET_PATH, PROFILES, SOCKET_PATH,
                                            _descendants, _drop, _process_starttime,
                                            _request, handle_connection)
@@ -23,6 +24,33 @@ from sovagrid_agent.agent import load_config
 
 
 class TerminalTests(unittest.TestCase):
+    def test_local_terminal_only_uses_the_explicit_policy(self):
+        config = {"allow_remote_commands": False, "allow_interactive_terminal": True}
+        client = mock.Mock(server_id="server-a")
+        client.request.side_effect = KeyboardInterrupt
+        terminal_loop(config, client)
+        client.request.assert_not_called()
+
+        config["terminal_permission_mode"] = "explicit"
+        with self.assertRaises(KeyboardInterrupt):
+            terminal_loop(config, client)
+        client.request.assert_called_once_with("GET", "/api/v1/servers/server-a/terminal/next")
+
+        client.reset_mock()
+        config["allow_interactive_terminal"] = False
+        terminal_loop(config, client)
+        client.request.assert_not_called()
+
+    def test_invalid_terminal_permission_mode_is_rejected(self):
+        config = {"hub_url": "https://hub.example", "server_id": "server-a",
+                  "token_file": "/tmp/sovagrid-test-token", "terminal_permission_mode": True}
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "agent.json")
+            with open(path, "w", encoding="utf-8") as output:
+                json.dump(config, output)
+            with self.assertRaisesRegex(ValueError, "terminal_permission_mode"):
+                load_config(path)
+
     def test_promoted_hub_uses_a_distinct_fixed_broker_profile(self):
         self.assertEqual(PROFILES["standard"],
                          (SOCKET_PATH, "sovagrid", "sovagrid-shell", "/var/lib/sovagrid-shell"))
@@ -37,7 +65,6 @@ class TerminalTests(unittest.TestCase):
                       "allow_remote_commands": True,
                       "allow_interactive_terminal": True}
             path = os.path.join(directory, "agent.json")
-            import json
             with open(path, "w", encoding="utf-8") as output:
                 json.dump(config, output)
             self.assertEqual(load_config(path)["terminal_socket"], LOCAL_SOCKET_PATH)

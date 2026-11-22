@@ -34,6 +34,7 @@ from .metrics import collect
 from .vpn_inventory import read_snapshot as read_vpn_inventory
 from .children import reserved as _reserved_children
 from .files import validate_roots
+from .terminal_policy import validate_terminal_permission_mode
 from .amnezia import HELPER as _AMNEZIA_HELPER, command_argv as _amnezia_command_argv
 from .amnezia import sanitize_result as _sanitize_amnezia_result
 from .journal import MARKER as _JOURNAL_MARKER, configured_units, parse_journal_request, request_broker
@@ -548,6 +549,7 @@ def load_config(path: str) -> dict:
         raise ValueError("allow_remote_commands must be boolean")
     if not isinstance(config.get("allow_interactive_terminal", False), bool):
         raise ValueError("allow_interactive_terminal must be boolean")
+    validate_terminal_permission_mode(config)
     from .terminal_broker import PROFILES, SOCKET_PATH
     if config.get("terminal_socket", SOCKET_PATH) not in {row[0] for row in PROFILES.values()}:
         raise ValueError("terminal_socket must be a SovaGrid broker socket")

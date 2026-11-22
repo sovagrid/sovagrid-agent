@@ -21,6 +21,7 @@ import urllib.error
 import uuid
 
 from .terminal_broker import SOCKET_PATH
+from .terminal_policy import terminal_poll_allowed
 
 
 def _encoded(data: bytes) -> str:
@@ -172,7 +173,7 @@ def run_session(client, session: dict, socket_path: str = SOCKET_PATH):
 
 def terminal_loop(config: dict, client, quiescence=None):
     """A dedicated poller counts a fetched PTY until its session exits."""
-    if not config.get("allow_remote_commands", False) or not config.get("allow_interactive_terminal", False):
+    if not terminal_poll_allowed(config):
         return
     while True:
         try:
