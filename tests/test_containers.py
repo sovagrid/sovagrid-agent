@@ -121,7 +121,7 @@ class ContainerTests(unittest.TestCase):
             raise AssertionError("unexpected Engine request")
         engine_socket = mock.Mock()
         engine_socket.stat.return_value = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o660, st_uid=os.getuid())
-        with mock.patch("sovagrid_agent.container_collector._get", side_effect=fake_get):
+        with mock.patch.object(container_collector.ContainerAPI, "get_json", autospec=True, side_effect=fake_get):
             result = _engine("docker", engine_socket, owner_uid=os.getuid())
             self.assertEqual(result["source_status"], "ok")
             self.assertEqual(len(result["containers"]), 1)
@@ -152,8 +152,8 @@ class ContainerTests(unittest.TestCase):
                         {"Id": "b" * 64, "Names": [], "Image": "other:1"},
                         {"Id": "b" * 64, "Names": ["/other"], "Image": ""},
                         valid):
-            with self.subTest(omitted=omitted), mock.patch(
-                    "sovagrid_agent.container_collector._get", return_value=[valid, omitted]):
+            with self.subTest(omitted=omitted), mock.patch.object(
+                    container_collector.ContainerAPI, "get_json", return_value=[valid, omitted]):
                 result = _engine("docker", socket_path, owner_uid=os.getuid())
                 self.assertEqual(result["source_status"], "ok")
                 self.assertTrue(result["truncated"])

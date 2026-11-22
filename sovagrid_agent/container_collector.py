@@ -2,8 +2,9 @@
 # Copyright (C) 2026 Jigokuraku01
 """Opt-in, root-only collector for bounded Docker/Podman read-only inventory.
 
-Only fixed GET endpoints are requested on local Unix sockets. The raw Engine
-responses (which may contain configuration secrets) are never logged or saved.
+The collector requests only fixed GET endpoints on local Unix sockets. Its raw
+Engine responses are never logged or saved. The container brokers reuse the
+transport in this module.
 """
 
 from __future__ import annotations
@@ -12,18 +13,22 @@ import grp
 import http.client
 import json
 import os
+import re
 import socket
 import stat
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .containers import (CONTAINER_ID, LOCAL_SNAPSHOT, MAX_CONTAINERS,
                          MAX_SNAPSHOT_BYTES, SNAPSHOT, validate_snapshot)
 
+
 SOCKETS = {"docker": Path("/run/docker.sock"), "podman": Path("/run/podman/podman.sock")}
-API_PREFIX = "/v1.40"
+DOCKER_API_MINORS = (40, 44)
+PODMAN_API_PREFIX = "/v1.40"
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -37,19 +42,74 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock.connect(str(self.path))
 
 
-def _get(path: Path, endpoint: str, *, limit: int, timeout: float) -> object:
+@contextmanager
+def _request(path, method, endpoint, *, timeout, headers, body=None):
     client = UnixHTTPConnection(path, timeout)
     try:
-        client.request("GET", API_PREFIX + endpoint, headers={"Accept": "application/json"})
-        response = client.getresponse()
-        if response.status != 200:
-            raise OSError("Engine API request failed")
-        raw = response.read(limit + 1)
-        if len(raw) > limit:
-            raise OSError("Engine API response exceeds limit")
-        return json.loads(raw)
+        client.request(method, endpoint, headers=headers, body=body)
+        yield client.getresponse()
     finally:
         client.close()
+
+
+def _read_json(response, limit):
+    if response.status != 200:
+        raise OSError("Engine API request failed")
+    raw = response.read(limit + 1)
+    if len(raw) > limit:
+        raise OSError("Engine API response exceeds limit")
+    try:
+        return json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError("Engine API JSON is too deeply nested") from exc
+
+
+def _minor_version(value):
+    match = re.fullmatch(r"1\.([1-9][0-9]{0,2})", value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError("Invalid Docker API version")
+    return int(match[1])
+
+
+def _docker_prefix(path, timeout):
+    # Use the original schema whenever the daemon supports it. Docker 29.0–29.2
+    # can require 1.44. Only use schemas SovaGrid knows, even on newer daemons.
+    with _request(path, "GET", "/version", timeout=min(1, timeout),
+                  headers={"Accept": "application/json"}) as response:
+        version = _read_json(response, 8192)
+    if not isinstance(version, dict):
+        raise ValueError("Invalid Docker API version response")
+    minimum = _minor_version(version.get("MinAPIVersion"))
+    maximum = _minor_version(version.get("ApiVersion"))
+    for minor in DOCKER_API_MINORS:
+        if minimum <= minor <= maximum:
+            return f"/v1.{minor}"
+    raise ValueError("Docker API version is unsupported")
+
+
+class ContainerAPI:
+    """Use one API version for an operation on an already verified local socket."""
+
+    def __init__(self, path: Path, engine: str):
+        self._path = path
+        self._prefix = PODMAN_API_PREFIX if engine == "podman" else None
+
+    @contextmanager
+    def request(self, method, endpoint, *, timeout, headers, body=None):
+        deadline = time.monotonic() + timeout
+        if self._prefix is None:
+            self._prefix = _docker_prefix(self._path, timeout)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Engine API request timed out")
+        with _request(self._path, method, self._prefix + endpoint, timeout=remaining,
+                      headers=headers, body=body) as response:
+            yield response
+
+    def get_json(self, endpoint, *, limit, timeout):
+        with self.request("GET", endpoint, timeout=timeout,
+                          headers={"Accept": "application/json"}) as response:
+            return _read_json(response, limit)
 
 
 def _valid_name(value, limit: int) -> str | None:
@@ -60,12 +120,12 @@ def _nonnegative_int(value, maximum: int) -> int | None:
     return value if type(value) is int and 0 <= value <= maximum else None
 
 
-def _inspect_fields(path: Path, ident: str, deadline: float) -> tuple[int | None, str | None]:
+def _inspect_fields(api: ContainerAPI, ident: str, deadline: float) -> tuple[int | None, str | None]:
     if time.monotonic() >= deadline:
         return None, None
     try:
-        value = _get(path, f"/containers/{ident}/json", limit=65536,
-                     timeout=min(1.5, max(0.1, deadline - time.monotonic())))
+        value = api.get_json(f"/containers/{ident}/json", limit=65536,
+                             timeout=min(1.5, max(0.1, deadline - time.monotonic())))
     except (OSError, ValueError, http.client.HTTPException):
         return None, None
     if not isinstance(value, dict):
@@ -77,12 +137,12 @@ def _inspect_fields(path: Path, ident: str, deadline: float) -> tuple[int | None
     return restarts, health if health in ("starting", "healthy", "unhealthy") else None
 
 
-def _stats_fields(path: Path, ident: str, deadline: float) -> tuple[float | None, int | None]:
+def _stats_fields(api: ContainerAPI, ident: str, deadline: float) -> tuple[float | None, int | None]:
     if time.monotonic() >= deadline:
         return None, None
     try:
-        value = _get(path, f"/containers/{ident}/stats?stream=false&one-shot=true", limit=65536,
-                     timeout=min(1.5, max(0.1, deadline - time.monotonic())))
+        value = api.get_json(f"/containers/{ident}/stats?stream=false&one-shot=true", limit=65536,
+                             timeout=min(1.5, max(0.1, deadline - time.monotonic())))
     except (OSError, ValueError, http.client.HTTPException):
         return None, None
     if not isinstance(value, dict):
@@ -130,8 +190,9 @@ def _engine(name: str, path: Path, *, owner_uid: int = 0) -> dict:
         return unavailable("error")
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != owner_uid:
         return unavailable("no_access")
+    api = ContainerAPI(path, name)
     try:
-        raw = _get(path, f"/containers/json?all=1&limit={MAX_CONTAINERS + 1}", limit=262144, timeout=2)
+        raw = api.get_json(f"/containers/json?all=1&limit={MAX_CONTAINERS + 1}", limit=262144, timeout=2)
     except PermissionError:
         return unavailable("no_access")
     except (OSError, ValueError, http.client.HTTPException):
@@ -159,8 +220,8 @@ def _engine(name: str, path: Path, *, owner_uid: int = 0) -> dict:
         seen.add(ident)
         if state not in ("created", "running", "paused", "restarting", "removing", "exited", "dead"):
             state = "unknown"
-        restarts, health = _inspect_fields(path, ident, deadline)
-        cpu, memory = _stats_fields(path, ident, deadline) if state == "running" else (None, None)
+        restarts, health = _inspect_fields(api, ident, deadline)
+        cpu, memory = _stats_fields(api, ident, deadline) if state == "running" else (None, None)
         items.append({"id": ident, "name": container_name, "image": image, "state": state,
                       "health": health, "restarts": restarts,
                       "cpu_percent": cpu, "memory_bytes": memory})

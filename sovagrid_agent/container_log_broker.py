@@ -17,7 +17,7 @@ import signal
 import stat
 import time
 
-from .container_collector import API_PREFIX, SOCKETS, UnixHTTPConnection, _get
+from .container_collector import ContainerAPI, SOCKETS
 from .container_logs import MAX_OUTPUT_BYTES, parameters, safe_text
 from .containers import read_snapshot
 
@@ -93,21 +93,16 @@ def _identity(value: object, ident: str) -> bool:
             config.get("Image") == COMPOSE_IMAGES[service])
 
 
-def _raw_logs(path: Path, ident: str, lines: int) -> bytes:
-    client = UnixHTTPConnection(path, timeout=5)
-    try:
-        endpoint = (f"{API_PREFIX}/containers/{ident}/logs?follow=0&stdout=1&stderr=1"
-                    f"&timestamps=0&tail={lines}")
-        client.request("GET", endpoint, headers={"Accept": "application/octet-stream"})
-        response = client.getresponse()
+def _raw_logs(api: ContainerAPI, ident: str, lines: int) -> bytes:
+    endpoint = (f"/containers/{ident}/logs?follow=0&stdout=1&stderr=1"
+                f"&timestamps=0&tail={lines}")
+    with api.request("GET", endpoint, timeout=5, headers={"Accept": "application/octet-stream"}) as response:
         if response.status != 200:
             raise OSError("Container logs are unavailable")
         raw = response.read(MAX_RAW_BYTES + 1)
         if len(raw) > MAX_RAW_BYTES:
             raise OverflowError("Container logs exceed the bounded read")
         return raw
-    finally:
-        client.close()
 
 
 def _decode(raw: bytes, *, tty: bool) -> str:
@@ -140,7 +135,7 @@ def _decode(raw: bytes, *, tty: bool) -> str:
 
 
 def execute(engine: str, ident: str, lines: int, *, snapshot: dict | None = None,
-            getter=_get, logs_getter=_raw_logs, marker: Path = MARKER,
+            getter=ContainerAPI.get_json, logs_getter=_raw_logs, marker: Path = MARKER,
             now: int | None = None) -> dict:
     parameters(engine, ident, lines)
     with _time_limit():
@@ -148,11 +143,12 @@ def execute(engine: str, ident: str, lines: int, *, snapshot: dict | None = None
         _inventory(engine, ident, now=now, snapshot=snapshot)
         path = SOCKETS[engine]
         _socket(path)
-        value = getter(path, f"/containers/{ident}/json", limit=65536, timeout=2)
+        api = ContainerAPI(path, engine)
+        value = getter(api, f"/containers/{ident}/json", limit=65536, timeout=2)
         if not _identity(value, ident):
             raise PermissionError("Container identity is not SovaGrid-managed")
         try:
-            output = _decode(logs_getter(path, ident, lines), tty=value["Config"]["Tty"])
+            output = _decode(logs_getter(api, ident, lines), tty=value["Config"]["Tty"])
         except OverflowError:
             return {"state": "output_limited", "exit_code": None,
                     "output": "Container logs exceed the 8192-byte limit; request fewer lines"}

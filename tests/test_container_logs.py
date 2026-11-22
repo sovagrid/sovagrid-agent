@@ -9,7 +9,6 @@ import json
 import socket
 import time
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,6 +16,7 @@ from sovagrid_agent import container_log_broker as broker
 from sovagrid_agent import service_broker
 from sovagrid_agent.agent import _command_plan, run_once
 from sovagrid_agent.container_logs import MARKER, parse_command, request_broker
+from test_container_engine import engine_socket
 
 
 IDENT = "a" * 64
@@ -70,27 +70,17 @@ class ContainerLogsTests(unittest.TestCase):
                 request_broker("docker", IDENT, 10)
 
     def test_engine_request_is_fixed_read_only_and_never_follows(self):
-        seen = []
-
-        class Engine:
-            def __init__(self, path, timeout):
-                seen.append((path, timeout))
-
-            def request(self, method, endpoint, headers):
-                seen.append((method, endpoint, headers))
-
-            def getresponse(self):
-                return SimpleNamespace(status=200, read=lambda _size: frame(1, b"ok\n"))
-
-            def close(self):
-                seen.append("closed")
-
-        with mock.patch.object(broker, "UnixHTTPConnection", Engine):
-            self.assertEqual(broker._raw_logs(Path("/run/docker.sock"), IDENT, 10),
-                             frame(1, b"ok\n"))
-        self.assertEqual(seen[1], ("GET", f"/v1.40/containers/{IDENT}/logs?follow=0&stdout=1&stderr=1"
-                                  "&timestamps=0&tail=10", {"Accept": "application/octet-stream"}))
-        self.assertEqual(seen[-1], "closed")
+        version = ("GET", "/version")
+        inspected = ("GET", f"/v1.44/containers/{IDENT}/json")
+        logs = ("GET", f"/v1.44/containers/{IDENT}/logs?follow=0&stdout=1&stderr=1&timestamps=0&tail=10")
+        replies = {version: (200, {"MinAPIVersion": "1.44", "ApiVersion": "1.52"}),
+                   inspected: (200, inspect()), logs: (200, frame(1, b"ok\n"))}
+        with engine_socket(replies) as (path, seen), mock.patch.object(broker, "SOCKETS", {"docker": path}), \
+                mock.patch.object(broker, "_enabled"), mock.patch.object(broker, "_socket") as verify_socket:
+            result = broker.execute("docker", IDENT, 10, snapshot=inventory(), now=NOW)
+            self.assertEqual(result, {"state": "succeeded", "exit_code": 0, "output": "ok\n"})
+            self.assertEqual(seen, [version, inspected, logs])
+            verify_socket.assert_called_once_with(path)
 
     def test_agent_intercepts_only_canonical_full_id_request(self):
         command = f"{MARKER} read docker {IDENT} 25"

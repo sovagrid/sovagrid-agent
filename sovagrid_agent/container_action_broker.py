@@ -19,7 +19,7 @@ import stat
 from typing import Callable
 
 from .container_actions import ACTIONS, STATES, parameters
-from .container_collector import API_PREFIX, SOCKETS, UnixHTTPConnection, _get
+from .container_collector import ContainerAPI, SOCKETS
 from .containers import CONTAINER_ID
 
 
@@ -231,16 +231,11 @@ def _identity(value: object, ident: str, expected: dict) -> str:
     return status
 
 
-def _post(path: Path, endpoint: str) -> int:
-    client = UnixHTTPConnection(path, timeout=12)
-    try:
-        client.request("POST", API_PREFIX + endpoint, body=b"",
-                       headers={"Content-Length": "0", "Accept": "application/json"})
-        response = client.getresponse()
+def _post(api: ContainerAPI, endpoint: str) -> int:
+    with api.request("POST", endpoint, timeout=12, body=b"",
+                     headers={"Content-Length": "0", "Accept": "application/json"}) as response:
         response.read(513)
         return response.status
-    finally:
-        client.close()
 
 
 def _result(action: str, ident: str, result: str, status: str | None) -> dict:
@@ -248,7 +243,7 @@ def _result(action: str, ident: str, result: str, status: str | None) -> dict:
 
 
 def execute(action: str, ident: str, policy: dict[str, dict], *,
-            getter: Callable = _get, poster: Callable = _post,
+            getter: Callable = ContainerAPI.get_json, poster: Callable = _post,
             pre_action_check: Callable[[], bool] | None = None) -> dict:
     """Never POST unless exact policy, inspect identity, and peer checks hold."""
     parameters(action, ident)
@@ -258,7 +253,8 @@ def execute(action: str, ident: str, policy: dict[str, dict], *,
     with _deadline():
         path = SOCKETS["docker"]
         _socket(path)
-        before = _identity(getter(path, f"/containers/{ident}/json", limit=65536, timeout=3),
+        api = ContainerAPI(path, "docker")
+        before = _identity(getter(api, f"/containers/{ident}/json", limit=65536, timeout=3),
                            ident, entry)
         if action == "status":
             return _result(action, ident, "ok", before)
@@ -269,10 +265,10 @@ def execute(action: str, ident: str, policy: dict[str, dict], *,
             raise PermissionError("Agent identity changed before container action")
         endpoint = f"/containers/{ident}/{action}" + ("?t=10" if action in ("stop", "restart") else "")
         try:
-            code = poster(path, endpoint)
+            code = poster(api, endpoint)
             if code != 204:
                 return _result(action, ident, "uncertain", None)
-            after = _identity(getter(path, f"/containers/{ident}/json", limit=65536, timeout=3),
+            after = _identity(getter(api, f"/containers/{ident}/json", limit=65536, timeout=3),
                               ident, entry)
         except (OSError, ValueError, http.client.HTTPException):
             return _result(action, ident, "uncertain", None)

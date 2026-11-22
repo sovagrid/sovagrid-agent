@@ -17,6 +17,7 @@ from sovagrid_agent import container_actions as protocol
 from sovagrid_agent import service_broker
 from sovagrid_agent.agent import _command_plan, run_once
 from sovagrid_agent.service_control import LOCAL_SOCKET_PATH, SOCKET_PATH
+from test_container_engine import engine_socket
 
 
 IDENT = "a" * 64
@@ -112,6 +113,23 @@ class ContainerActionTests(unittest.TestCase):
             poster.assert_not_called()
         with self.assertRaises(PermissionError):
             action.execute("stop", "c" * 64, self.policy)
+
+    def test_docker_action_keeps_the_negotiated_version_and_peer_check(self):
+        version = ("GET", "/version")
+        inspect = ("GET", f"/v1.44/containers/{IDENT}/json")
+        restart = ("POST", f"/v1.44/containers/{IDENT}/restart?t=10")
+        replies = {version: (200, {"MinAPIVersion": "1.44", "ApiVersion": "1.52"}),
+                   inspect: (200, inspected()), restart: (204, b"")}
+        with engine_socket(replies) as (path, seen), mock.patch.object(action, "SOCKETS", {"docker": path}), \
+                mock.patch.object(action, "_socket") as verify_socket:
+            with self.assertRaises(PermissionError):
+                action.execute("restart", IDENT, self.policy, pre_action_check=lambda: False)
+            self.assertEqual(seen, [version, inspect])
+            seen.clear()
+            result = action.execute("restart", IDENT, self.policy, pre_action_check=lambda: True)
+            self.assertEqual(result["result"], "ok")
+            self.assertEqual(seen, [version, inspect, restart, inspect])
+            self.assertEqual(verify_socket.call_args_list, [mock.call(path), mock.call(path)])
 
     def test_shared_host_resources_and_malformed_inspect_fail_before_post(self):
         baseline = inspected()
