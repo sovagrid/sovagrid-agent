@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import json
 import socket
-from typing import Any
+from typing import cast
 
 from .containers import CONTAINER_ID
+from .results import ContainerActionResponse, JobResult
 from .service_control import MAX_MESSAGE, SOCKET_PATH, SOCKET_PROFILES, unique_pairs
 
 
@@ -38,7 +39,7 @@ def parse_command(command: str) -> tuple[str, str] | None:
     return parameters(parts[1], parts[3])
 
 
-def validate_response(value: Any, action: str, ident: str) -> dict:
+def validate_response(value: object, action: str, ident: str) -> ContainerActionResponse:
     parameters(action, ident)
     if (not isinstance(value, dict) or set(value) != RESPONSE_FIELDS or
             value["action"] != action or value["id"] != ident or
@@ -47,10 +48,10 @@ def validate_response(value: Any, action: str, ident: str) -> dict:
              (not isinstance(value["state"], str) or value["state"] not in STATES)) or
             (value["result"] == "ok" and value["state"] is None)):
         raise ValueError("Invalid container action response")
-    return {key: value[key] for key in ("action", "id", "result", "state")}
+    return cast(ContainerActionResponse, {key: value[key] for key in ("action", "id", "result", "state")})
 
 
-def request_broker(action: str, ident: str, socket_path: str = SOCKET_PATH) -> dict:
+def request_broker(action: str, ident: str, socket_path: str = SOCKET_PATH) -> ContainerActionResponse:
     parameters(action, ident)
     if socket_path not in SOCKET_PROFILES:
         raise ValueError("Invalid container action socket")
@@ -75,7 +76,7 @@ def request_broker(action: str, ident: str, socket_path: str = SOCKET_PATH) -> d
     return validate_response(value, action, ident)
 
 
-def job_result(value: dict, action: str, ident: str) -> dict:
+def job_result(value: object, action: str, ident: str) -> JobResult:
     public = validate_response(value, action, ident)
     result = public["result"]
     return {"state": "succeeded" if result == "ok" else

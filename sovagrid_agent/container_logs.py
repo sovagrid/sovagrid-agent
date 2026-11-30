@@ -7,6 +7,9 @@ from __future__ import annotations
 import json
 import re
 import socket
+from typing import cast
+
+from .results import JobResult
 
 from .service_control import SOCKET_PATH
 
@@ -45,7 +48,7 @@ def safe_text(value: object) -> bool:
     return isinstance(value, str) and all(char.isprintable() or char in "\n\t" for char in value)
 
 
-def _unique(pairs):
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -54,7 +57,7 @@ def _unique(pairs):
     return result
 
 
-def request_broker(engine: str, ident: str, lines: int, socket_path: str = SOCKET_PATH) -> dict:
+def request_broker(engine: str, ident: str, lines: int, socket_path: str = SOCKET_PATH) -> JobResult:
     """Only the root service broker touches the Engine socket or log bytes."""
     parameters(engine, ident, lines)
     request = json.dumps({"operation": "container_logs", "engine": engine,
@@ -83,4 +86,4 @@ def request_broker(engine: str, ident: str, lines: int, socket_path: str = SOCKE
             not safe_text(value["output"]) or
             len(value["output"].encode("utf-8")) > MAX_OUTPUT_BYTES):
         raise ValueError("Invalid container log response")
-    return value
+    return cast(JobResult, value)

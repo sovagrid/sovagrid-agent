@@ -21,8 +21,11 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from collections.abc import Iterator, Mapping
+from typing import Protocol
 
-from .containers import (CONTAINER_ID, LOCAL_SNAPSHOT, MAX_CONTAINERS,
+from .containers import (CONTAINER_ID, ContainerInfo, ContainerSnapshot, EngineSnapshot,
+                         LOCAL_SNAPSHOT, MAX_CONTAINERS,
                          MAX_SNAPSHOT_BYTES, SNAPSHOT, validate_snapshot)
 
 
@@ -32,18 +35,20 @@ PODMAN_API_PREFIX = "/v1.40"
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, path: Path, timeout: float):
+    def __init__(self, path: Path, timeout: float) -> None:
         super().__init__("localhost", timeout=timeout)
         self.path = path
+        self._socket_timeout = timeout
 
-    def connect(self):
+    def connect(self) -> None:
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
+        self.sock.settimeout(self._socket_timeout)
         self.sock.connect(str(self.path))
 
 
 @contextmanager
-def _request(path, method, endpoint, *, timeout, headers, body=None):
+def _request(path: Path, method: str, endpoint: str, *, timeout: float,
+             headers: Mapping[str, str], body: bytes | None = None) -> Iterator[http.client.HTTPResponse]:
     client = UnixHTTPConnection(path, timeout)
     try:
         client.request(method, endpoint, headers=headers, body=body)
@@ -52,7 +57,7 @@ def _request(path, method, endpoint, *, timeout, headers, body=None):
         client.close()
 
 
-def _read_json(response, limit):
+def _read_json(response: http.client.HTTPResponse, limit: int) -> object:
     if response.status != 200:
         raise OSError("Engine API request failed")
     raw = response.read(limit + 1)
@@ -64,14 +69,14 @@ def _read_json(response, limit):
         raise ValueError("Engine API JSON is too deeply nested") from exc
 
 
-def _minor_version(value):
+def _minor_version(value: object) -> int:
     match = re.fullmatch(r"1\.([1-9][0-9]{0,2})", value) if isinstance(value, str) else None
     if match is None:
         raise ValueError("Invalid Docker API version")
     return int(match[1])
 
 
-def _docker_prefix(path, timeout):
+def _docker_prefix(path: Path, timeout: float) -> str:
     # Use the original schema whenever the daemon supports it. Docker 29.0–29.2
     # can require 1.44. Only use schemas SovaGrid knows, even on newer daemons.
     with _request(path, "GET", "/version", timeout=min(1, timeout),
@@ -90,12 +95,13 @@ def _docker_prefix(path, timeout):
 class ContainerAPI:
     """Use one API version for an operation on an already verified local socket."""
 
-    def __init__(self, path: Path, engine: str):
+    def __init__(self, path: Path, engine: str) -> None:
         self._path = path
         self._prefix = PODMAN_API_PREFIX if engine == "podman" else None
 
     @contextmanager
-    def request(self, method, endpoint, *, timeout, headers, body=None):
+    def request(self, method: str, endpoint: str, *, timeout: float,
+                headers: Mapping[str, str], body: bytes | None = None) -> Iterator[http.client.HTTPResponse]:
         deadline = time.monotonic() + timeout
         if self._prefix is None:
             self._prefix = _docker_prefix(self._path, timeout)
@@ -106,17 +112,22 @@ class ContainerAPI:
                       headers=headers, body=body) as response:
             yield response
 
-    def get_json(self, endpoint, *, limit, timeout):
+    def get_json(self, endpoint: str, *, limit: int, timeout: float) -> object:
         with self.request("GET", endpoint, timeout=timeout,
                           headers={"Accept": "application/json"}) as response:
             return _read_json(response, limit)
 
 
-def _valid_name(value, limit: int) -> str | None:
+class JSONGetter(Protocol):
+    def __call__(self, api: ContainerAPI, /, endpoint: str, *, limit: int,
+                 timeout: float) -> object: ...
+
+
+def _valid_name(value: object, limit: int) -> str | None:
     return value if isinstance(value, str) and 1 <= len(value) <= limit and value.isprintable() else None
 
 
-def _nonnegative_int(value, maximum: int) -> int | None:
+def _nonnegative_int(value: object, maximum: int) -> int | None:
     return value if type(value) is int and 0 <= value <= maximum else None
 
 
@@ -168,7 +179,8 @@ def _stats_fields(api: ContainerAPI, ident: str, deadline: float) -> tuple[float
             if online is None:
                 per_cpu = current_usage.get("percpu_usage")
                 online = len(per_cpu) if isinstance(per_cpu, list) else None
-            if (None not in (now_cpu, old_cpu, now_system, old_system) and
+            if (now_cpu is not None and old_cpu is not None and
+                    now_system is not None and old_system is not None and
                     type(online) is int and 1 <= online <= 1024 and
                     now_cpu >= old_cpu and now_system > old_system):
                 estimate = round(100 * (now_cpu - old_cpu) * online / (now_system - old_system), 2)
@@ -177,9 +189,10 @@ def _stats_fields(api: ContainerAPI, ident: str, deadline: float) -> tuple[float
     return percent, used
 
 
-def _engine(name: str, path: Path, *, owner_uid: int = 0) -> dict:
-    unavailable = lambda reason: {"engine": name, "source_status": "unavailable", "reason": reason,
-                                  "truncated": False, "containers": []}
+def _engine(name: str, path: Path, *, owner_uid: int = 0) -> EngineSnapshot:
+    def unavailable(reason: str) -> EngineSnapshot:
+        return {"engine": name, "source_status": "unavailable", "reason": reason,
+                "truncated": False, "containers": []}
     try:
         info = path.stat(follow_symlinks=False)
     except FileNotFoundError:
@@ -200,7 +213,7 @@ def _engine(name: str, path: Path, *, owner_uid: int = 0) -> dict:
     if not isinstance(raw, list):
         return unavailable("error")
     deadline = time.monotonic() + 10
-    items = []
+    items: list[ContainerInfo] = []
     seen = set()
     complete = len(raw) <= MAX_CONTAINERS
     for entry in raw[:MAX_CONTAINERS]:
@@ -232,9 +245,9 @@ def _engine(name: str, path: Path, *, owner_uid: int = 0) -> dict:
             "truncated": not complete, "containers": items}
 
 
-def collect() -> dict:
+def collect() -> ContainerSnapshot:
     engines = [_engine(name, path) for name, path in SOCKETS.items()]
-    value = {"version": 1, "collected_at": int(time.time()), "engines": engines}
+    value: ContainerSnapshot = {"version": 1, "collected_at": int(time.time()), "engines": engines}
     # A long but valid image/name must not crowd out host metrics in the
     # Agent's 12 KiB detail envelope. Keep the shape and mark a clipped list.
     while len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()) >= MAX_SNAPSHOT_BYTES:
@@ -246,7 +259,7 @@ def collect() -> dict:
     return validate_snapshot(value)
 
 
-def save(value: dict, path: Path = SNAPSHOT, *, group_gid: int | None = None) -> None:
+def save(value: object, path: Path = SNAPSHOT, *, group_gid: int | None = None) -> None:
     if os.geteuid() != 0:
         raise PermissionError("container collector requires root")
     if group_gid is None:

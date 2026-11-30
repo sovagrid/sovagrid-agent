@@ -19,6 +19,7 @@ from .terminal_policy import terminal_poll_allowed
 from .files import file_loop
 from .checks import CheckWorkers
 from .trial_gate import from_environment as external_trial_gate_from_environment
+from .trial_gate import ExternalTrialGate
 
 
 def _protect_agent_process() -> None:
@@ -35,7 +36,8 @@ def _protect_agent_process() -> None:
         raise RuntimeError("Agent process hardening failed") from exc
 
 
-def _run(args, *, trial_mode: bool = False, gate=None) -> None:
+def _run(args: argparse.Namespace, *, trial_mode: bool = False,
+         gate: ExternalTrialGate | None = None) -> None:
     normal_config = load_config(args.config)
     config = normal_config
     if trial_mode:
@@ -87,6 +89,8 @@ def _run(args, *, trial_mode: bool = False, gate=None) -> None:
         config = normal_config
         for thread in prepared_threads:
             thread.start()
+        if prepared_checks is None:
+            raise RuntimeError("Check workers were not prepared")
         checks = prepared_checks.start()
         dispatch_started = True
 
@@ -106,7 +110,7 @@ def _run(args, *, trial_mode: bool = False, gate=None) -> None:
             started = time.monotonic()
             try:
                 run_once(config, client, quiescence)
-                if promote_cycle:
+                if promote_cycle and gate is not None:
                     gate.mark_ready()
                 failures = 0
             except KeyboardInterrupt:
@@ -132,7 +136,7 @@ def _run(args, *, trial_mode: bool = False, gate=None) -> None:
             control.stop()
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> None:
     _protect_agent_process()
     parser = argparse.ArgumentParser(description="SovaGrid Ubuntu agent")
     parser.add_argument("--config", default="/etc/sovagrid/agent.json")

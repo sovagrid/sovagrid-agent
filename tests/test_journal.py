@@ -12,7 +12,7 @@ from unittest import mock
 
 from sovagrid_agent.agent import _command_plan, load_config, run_command, run_once
 from sovagrid_agent.journal import MARKER, configured_units, journal_argv, parse_journal_request, request_broker
-from sovagrid_agent.journal_broker import _request, _send_result, handle_connection, read_policy
+from sovagrid_agent.journal_broker import _request, handle_connection, read_policy
 
 
 class JournalTests(unittest.TestCase):

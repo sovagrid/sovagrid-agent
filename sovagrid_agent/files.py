@@ -9,6 +9,7 @@ O_NOFOLLOW. Nothing in this module needs a root identity or a shell.
 from __future__ import annotations
 
 import base64
+import binascii
 import contextlib
 import hashlib
 import itertools
@@ -18,6 +19,11 @@ import re
 import stat
 import time
 import uuid
+from collections.abc import Mapping
+from typing import cast
+
+from .file_types import (FileEntry, FileHubClient, FileOperationResult, FileQuiescence,
+                         FileRequest, FileResponse)
 
 MAX_TEXT_BYTES = 8192
 MAX_ENTRIES = 200
@@ -28,12 +34,12 @@ _NOFOLLOW = os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 class FileError(Exception):
-    def __init__(self, code: str):
+    def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
 
 
-def _components(path: str) -> list[str]:
+def _components(path: object) -> list[str]:
     if not isinstance(path, str) or "\x00" in path or "\\" in path:
         raise FileError("invalid_path")
     try:
@@ -50,7 +56,7 @@ def _components(path: str) -> list[str]:
     return parts
 
 
-def validate_roots(config: dict) -> dict[str, str]:
+def validate_roots(config: Mapping[str, object]) -> dict[str, str]:
     roots = config.get("file_roots", {})
     if not isinstance(roots, dict) or len(roots) > 8:
         raise ValueError("file_roots must map at most eight names to absolute paths")
@@ -64,10 +70,10 @@ def validate_roots(config: dict) -> dict[str, str]:
             _components(path[1:])
         except FileError as exc:
             raise ValueError("Invalid file root") from exc
-    return roots
+    return cast(dict[str, str], roots)
 
 
-def _open_directory(root_path: str, relative_parts: list[str]):
+def _open_directory(root_path: str, relative_parts: list[str]) -> int:
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         for part in _components(root_path[1:]) + relative_parts:
@@ -80,12 +86,12 @@ def _open_directory(root_path: str, relative_parts: list[str]):
         raise
 
 
-def _etag(info, content: bytes) -> str:
+def _etag(info: os.stat_result, content: bytes) -> str:
     marker = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_size}:".encode("ascii")
     return hashlib.sha256(marker + content).hexdigest()
 
 
-def _regular_content(parent_fd: int, name: str):
+def _regular_content(parent_fd: int, name: str) -> tuple[bytes, os.stat_result]:
     fd = os.open(name, os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
     try:
         before = os.fstat(fd)
@@ -116,12 +122,12 @@ def _regular_content(parent_fd: int, name: str):
         os.close(fd)
 
 
-def _decode_content(encoded: str) -> bytes:
+def _decode_content(encoded: object) -> bytes:
     if not isinstance(encoded, str) or len(encoded) > 10923 or not re.fullmatch(r"[A-Za-z0-9_-]*", encoded):
         raise FileError("invalid_content")
     try:
         data = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
-    except (ValueError, base64.binascii.Error) as exc:
+    except (ValueError, binascii.Error) as exc:
         raise FileError("invalid_content") from exc
     if (len(data) > MAX_TEXT_BYTES
             or base64.urlsafe_b64encode(data).decode("ascii").rstrip("=") != encoded):
@@ -135,7 +141,7 @@ def _decode_content(encoded: str) -> bytes:
     return data
 
 
-def operate(config: dict, request: dict) -> dict:
+def operate(config: Mapping[str, object], request: FileRequest) -> FileResponse:
     """Run one validated operation; errors have fixed codes and no path text."""
     if os.geteuid() == 0:
         raise PermissionError("File operations may not execute as root")
@@ -166,7 +172,7 @@ def operate(config: dict, request: dict) -> dict:
         if action == "list":
             directory = _open_directory(roots[root], parts)
             try:
-                entries = []
+                entries: list[FileEntry] = []
                 # Cap scanning even when an attacker creates millions of names.
                 with os.scandir(directory) as scan:
                     names = sorted(item.name for item in itertools.islice(scan, MAX_ENTRIES + 1))
@@ -188,7 +194,7 @@ def operate(config: dict, request: dict) -> dict:
                         kind = "file"
                     else:
                         continue
-                    entry = {"name": name, "kind": kind, "size": info.st_size if kind == "file" else None}
+                    entry: FileEntry = {"name": name, "kind": kind, "size": info.st_size if kind == "file" else None}
                     cost = len(json.dumps(entry, ensure_ascii=True, separators=(",", ":")).encode("ascii")) + 1
                     if listed_bytes + cost > MAX_LIST_JSON_BYTES:
                         truncated = True
@@ -205,7 +211,8 @@ def operate(config: dict, request: dict) -> dict:
             if action == "read":
                 return {"content": base64.urlsafe_b64encode(content).decode("ascii").rstrip("="),
                         "etag": current_etag, "size": len(content)}
-            if (not isinstance(request.get("etag"), str) or not _HEX.fullmatch(request["etag"])):
+            expected_etag = request.get("etag")
+            if not isinstance(expected_etag, str) or not _HEX.fullmatch(expected_etag):
                 raise FileError("invalid_etag")
             if request["etag"] != current_etag:
                 raise FileError("conflict")
@@ -249,7 +256,8 @@ def operate(config: dict, request: dict) -> dict:
         raise FileError("unavailable") from exc
 
 
-def file_loop(config: dict, client, quiescence=None):
+def file_loop(config: Mapping[str, object], client: FileHubClient,
+              quiescence: FileQuiescence | None = None) -> None:
     """Keep each fetched file action counted through its result POST."""
     if not config.get("allow_remote_commands", False) or not config.get("allow_file_manager", False):
         return
@@ -264,7 +272,7 @@ def file_loop(config: dict, client, quiescence=None):
                     continue
                 try:
                     value = operate(config, item["request"])
-                    result = {"state": "succeeded", "value": value}
+                    result: FileOperationResult = {"state": "succeeded", "value": value}
                 except FileError as exc:
                     result = {"state": "failed", "code": exc.code}
                 except Exception:

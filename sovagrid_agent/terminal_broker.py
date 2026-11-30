@@ -22,6 +22,8 @@ import struct
 import sys
 import termios
 import time
+from types import FrameType
+from typing import cast
 from pathlib import Path
 
 
@@ -64,15 +66,15 @@ def _peer_uid(conn: socket.socket) -> int:
     if not hasattr(socket, "SO_PEERCRED"):
         raise RuntimeError("Linux peer credentials are required")
     credentials = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    _pid, uid, _gid = struct.unpack("3i", credentials)
+    _pid, uid, _gid = cast(tuple[int, int, int], struct.unpack("3i", credentials))
     return uid
 
 
-def _set_size(fd: int, cols: int, rows: int):
+def _set_size(fd: int, cols: int, rows: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-def _drop(uid: int, gid: int):
+def _drop(uid: int, gid: int) -> None:
     # The broker starts as this identity; no root/capability transition is
     # needed in the child or the handler after handing over the PTY.
     if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (uid, uid, gid, gid):
@@ -82,13 +84,13 @@ def _drop(uid: int, gid: int):
 def _enable_subreaper() -> bool:
     try:
         # Escaped background children are reparented to this session handler.
-        return ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
+        return bool(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0)
     except (AttributeError, OSError):
         return False
 
 
 def _proc_snapshot() -> dict[int, tuple[int, int]]:
-    snapshot = {}
+    snapshot: dict[int, tuple[int, int]] = {}
     try:
         paths = list(Path("/proc").iterdir())
     except OSError:
@@ -128,7 +130,7 @@ def _process_starttime(pid: int) -> int | None:
         return None
 
 
-def _signal_observed(observed: dict[int, int], signum: int):
+def _signal_observed(observed: dict[int, int], signum: int) -> None:
     for pid, starttime in observed.items():
         if _process_starttime(pid) != starttime:
             continue
@@ -138,7 +140,7 @@ def _signal_observed(observed: dict[int, int], signum: int):
             pass
 
 
-def _terminate_shell(pid: int, observed: dict[int, int], reaped: bool):
+def _terminate_shell(pid: int, observed: dict[int, int], reaped: bool) -> None:
     observed.update(_descendants(pid))
     if not reaped:
         try:
@@ -179,7 +181,7 @@ def _terminate_shell(pid: int, observed: dict[int, int], reaped: bool):
 
 def handle_connection(conn: socket.socket, expected_uid: int, shell_uid: int,
                       shell_gid: int, shell_home: str,
-                      shell_name: str = "sovagrid-shell"):
+                      shell_name: str = "sovagrid-shell") -> None:
     """Serve one connection in a forked handler process."""
     if _peer_uid(conn) != expected_uid:
         conn.close()
@@ -251,7 +253,7 @@ def handle_connection(conn: socket.socket, expected_uid: int, shell_uid: int,
         conn.close()
 
 
-def serve_activated(profile: str = "standard"):
+def serve_activated(profile: str = "standard") -> None:
     if profile not in PROFILES:
         raise RuntimeError("Unknown PTY broker profile")
     socket_path, agent_name, shell_name, shell_home = PROFILES[profile]
@@ -271,7 +273,7 @@ def serve_activated(profile: str = "standard"):
         raise RuntimeError("PTY shell home is missing")
     children: set[int] = set()
 
-    def reap(_signum, _frame):
+    def reap(_signum: int | None, _frame: FrameType | None) -> None:
         while True:
             try:
                 pid, _status = os.waitpid(-1, os.WNOHANG)

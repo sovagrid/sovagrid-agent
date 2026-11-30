@@ -23,6 +23,57 @@ import sys
 import time
 import uuid
 from urllib.parse import quote, urlsplit
+from collections.abc import Callable, Sequence
+from typing import Literal, Protocol, TypeGuard, TypedDict, cast
+
+
+class CheckFields(TypedDict):
+    id: str
+    name: str
+    enabled: bool
+    interval_seconds: int
+    timeout_seconds: int
+
+
+class HttpOptions(TypedDict, total=False):
+    ca_cert_der_b64: str
+
+
+class HttpCheck(CheckFields, HttpOptions):
+    kind: Literal["http"]
+    url: str
+
+
+class TcpCheck(CheckFields):
+    kind: Literal["tcp"]
+    host: str
+    port: int
+
+
+class DnsCheck(CheckFields):
+    kind: Literal["dns"]
+    host: str
+    record_type: Literal["A", "AAAA"]
+    expected_ip: str | None
+
+
+CheckDefinition = HttpCheck | TcpCheck | DnsCheck
+SocketAddress = tuple[str, int] | tuple[str, int, int, int] | tuple[int, bytes]
+AddressInfo = tuple[int, int, int, str, SocketAddress]
+
+
+class Resolver(Protocol):
+    def __call__(self, host: str, port: int | None, *, family: int, type: int,
+                 proto: int) -> Sequence[AddressInfo]: ...
+
+
+class CheckResult(TypedDict):
+    observed_at: int
+    status: str
+    latency_ms: int
+    http_status: int | None
+    tls_expires_at: int | None
+    error_code: str | None
 
 MAX_INPUT = 4096
 MAX_HEADERS = 32768
@@ -34,7 +85,7 @@ _RESULT_FIELDS = frozenset(("observed_at", "status", "latency_ms", "http_status"
 _DNS_LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\Z")
 
 
-def unique_object(pairs):
+def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         if key in value:
@@ -43,17 +94,17 @@ def unique_object(pairs):
     return value
 
 
-def canonical_uuid(value):
+def canonical_uuid(value: object) -> str:
     if not isinstance(value, str) or str(uuid.UUID(value)) != value:
         raise ValueError("Invalid ID")
     return value
 
 
-def _integer(value, low, high):
+def _integer(value: object, low: int, high: int) -> TypeGuard[int]:
     return type(value) is int and low <= value <= high
 
 
-def validate_host(value):
+def validate_host(value: object) -> str:
     if (not isinstance(value, str) or not value or len(value) > 253
             or not value.isascii() or any(c.isspace() or ord(c) < 33 or ord(c) == 127 for c in value)
             or any(c in value for c in "/\\@%[]")):
@@ -71,8 +122,8 @@ def validate_host(value):
     return value
 
 
-def validate_dns_target(host, record_type, expected_ip):
-    validate_host(host)
+def validate_dns_target(host: object, record_type: object, expected_ip: object) -> str:
+    host = validate_host(host)
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -94,13 +145,13 @@ def validate_dns_target(host, record_type, expected_ip):
     return host
 
 
-def _allowed_address(address):
+def _allowed_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     mapped = getattr(address, "ipv4_mapped", None)
     return not (address.is_unspecified or address.is_multicast
                 or (mapped is not None and (mapped.is_unspecified or mapped.is_multicast)))
 
 
-def http_target(url):
+def http_target(url: object) -> tuple[str, str, int, str]:
     if (not isinstance(url, str) or len(url.encode("utf-8")) > 1024
             or any(c.isspace() or ord(c) < 33 or ord(c) == 127 for c in url)
             or any(c in url for c in "\\?#")):
@@ -124,7 +175,7 @@ def http_target(url):
     return parsed.scheme, host, port or (443 if parsed.scheme == "https" else 80), parsed.path or "/"
 
 
-def decode_ca_der(value):
+def decode_ca_der(value: object) -> bytes:
     """Accept one canonical, bounded X.509 DER certificate as a trust anchor."""
     if not isinstance(value, str) or not value or len(value) > 4 * ((MAX_CA_DER + 2) // 3):
         raise ValueError("Invalid CA certificate")
@@ -160,7 +211,7 @@ def decode_ca_der(value):
     return raw
 
 
-def validate_definition(value):
+def validate_definition(value: object) -> CheckDefinition:
     common = {"id", "name", "kind", "enabled", "interval_seconds", "timeout_seconds"}
     if not isinstance(value, dict) or value.get("kind") not in ("http", "tcp", "dns"):
         raise ValueError("Invalid definition")
@@ -192,10 +243,10 @@ def validate_definition(value):
             raise ValueError("Invalid port")
     else:
         validate_dns_target(value["host"], value["record_type"], value["expected_ip"])
-    return dict(value)
+    return cast(CheckDefinition, dict(value))
 
 
-def validate_result(value, kind=None):
+def validate_result(value: object, kind: str | None = None) -> CheckResult:
     if not isinstance(value, dict) or set(value) != _RESULT_FIELDS:
         raise ValueError("Invalid result")
     if (not _integer(value["observed_at"], 1, 253402300799)
@@ -216,23 +267,24 @@ def validate_result(value, kind=None):
             or (kind == "dns" and code in ("http_error", "tls_error", "connect_error"))
             or (kind != "dns" and code == "dns_mismatch")):
         raise ValueError("Inconsistent result")
-    return dict(value)
+    return cast(CheckResult, dict(value))
 
 
-def result(started, error=None, http_status=None, tls_expires_at=None):
+def result(started: float, error: str | None = None, http_status: int | None = None,
+           tls_expires_at: int | None = None) -> CheckResult:
     return {"observed_at": int(time.time()), "status": "down" if error else "up",
             "latency_ms": min(10000, max(0, int((time.monotonic() - started) * 1000))),
             "http_status": http_status, "tls_expires_at": tls_expires_at, "error_code": error}
 
 
-def _remaining(deadline):
+def _remaining(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError
     return remaining
 
 
-def _connect(host, port, deadline, resolver):
+def _connect(host: str, port: int, deadline: float, resolver: Resolver) -> socket.socket:
     addresses = resolver(host, port, family=socket.AF_UNSPEC,
                          type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
     if not addresses:
@@ -257,7 +309,7 @@ def _connect(host, port, deadline, resolver):
     raise ConnectionError
 
 
-def _resolve_dns(value, resolver):
+def _resolve_dns(value: DnsCheck, resolver: Resolver) -> bool:
     family = socket.AF_INET if value["record_type"] == "A" else socket.AF_INET6
     addresses = resolver(value["host"], None, family=family,
                          type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
@@ -280,7 +332,7 @@ def _resolve_dns(value, resolver):
     return expected is None or ipaddress.ip_address(expected) in answer
 
 
-def _read_status(conn, deadline):
+def _read_status(conn: socket.socket, deadline: float) -> int:
     # One byte per recv prevents even a single response-body byte being read.
     # Total includes status line, every interim response, and the final CRLF.
     total = 0
@@ -300,7 +352,8 @@ def _read_status(conn, deadline):
             if byte == b"\n":
                 if not line.endswith(b"\r\n"):
                     raise ValueError("Invalid newline")
-                raw = bytes(line[:-2]); line.clear()
+                raw = bytes(line[:-2])
+                line.clear()
                 if not raw:
                     break
                 lines.append(raw)
@@ -317,7 +370,8 @@ def _read_status(conn, deadline):
             raise ValueError("Interim limit")
 
 
-def probe(value, *, resolver=socket.getaddrinfo, context_factory=ssl.create_default_context):
+def probe(value: object, *, resolver: Resolver = socket.getaddrinfo,
+          context_factory: Callable[[], ssl.SSLContext] = ssl.create_default_context) -> CheckResult:
     value = validate_definition(value)
     started = time.monotonic()
     deadline = started + value["timeout_seconds"]
@@ -347,8 +401,9 @@ def probe(value, *, resolver=socket.getaddrinfo, context_factory=ssl.create_defa
                         decode_ca_der(value["ca_cert_der_b64"])))
                 conn.settimeout(_remaining(deadline))
                 conn = context.wrap_socket(conn, server_hostname=host)
-                expiry = conn.getpeercert().get("notAfter")
-                if not expiry:
+                certificate = conn.getpeercert()
+                expiry = certificate.get("notAfter") if certificate else None
+                if not isinstance(expiry, str) or not expiry:
                     raise ssl.SSLError("Missing verified expiry")
                 stamp = ssl.cert_time_to_seconds(expiry)
                 if not math.isfinite(stamp) or not 1 <= stamp <= 253402300799:
@@ -388,7 +443,7 @@ def probe(value, *, resolver=socket.getaddrinfo, context_factory=ssl.create_defa
     return result(started, error, http_status, tls_expires_at)
 
 
-def _arm_parent_death(expected_pid):
+def _arm_parent_death(expected_pid: int) -> None:
     if sys.platform == "linux":
         # Called inside the freshly exec'd process, never preexec_fn in a
         # multithreaded Agent. Checking again closes the prctl setup race.
@@ -398,7 +453,7 @@ def _arm_parent_death(expected_pid):
         raise OSError("Parent unavailable")
 
 
-def main():
+def main() -> int:
     try:
         if len(sys.argv) != 2 or not sys.argv[1].isascii() or not sys.argv[1].isdecimal():
             return 1

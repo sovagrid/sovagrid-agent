@@ -9,7 +9,6 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest import mock
 
 from sovagrid_agent.service_setup import (PROFILES, Paths, ServiceSetup, SetupError,
                                           unit_content)

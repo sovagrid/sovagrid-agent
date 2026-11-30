@@ -12,6 +12,9 @@ import pwd
 import socket
 import stat
 import struct
+from typing import cast
+
+from .results import JobResult
 
 from .agent import run_command
 from .journal import MARKER, SOCKET_PATH, configured_units, journal_argv
@@ -21,7 +24,7 @@ POLICY_PATH = "/etc/sovagrid-journal/units.json"
 MAX_RESPONSE_BYTES = 12000
 
 
-def _unique_pairs(pairs):
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -58,7 +61,7 @@ def _peer_uid(conn: socket.socket) -> int:
     if not hasattr(socket, "SO_PEERCRED"):
         raise RuntimeError("Linux peer credentials are required")
     data = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    _pid, uid, _gid = struct.unpack("3i", data)
+    _pid, uid, _gid = cast(tuple[int, int, int], struct.unpack("3i", data))
     return uid
 
 
@@ -83,7 +86,7 @@ def _request(conn: socket.socket) -> tuple[str, int]:
     return unit, lines
 
 
-def _send_result(conn: socket.socket, result: dict):
+def _send_result(conn: socket.socket, result: JobResult) -> None:
     state, output = result["state"], result["output"]
     exit_code = result["exit_code"]
     if state not in ("succeeded", "failed", "timed_out", "output_limited") or not isinstance(output, str):
@@ -101,7 +104,7 @@ def _send_result(conn: socket.socket, result: dict):
 
 
 def handle_connection(conn: socket.socket, agent_uid: int, broker_gid: int,
-                      policy_path: str = POLICY_PATH):
+                      policy_path: str = POLICY_PATH) -> None:
     try:
         if _peer_uid(conn) != agent_uid:
             return
@@ -121,7 +124,7 @@ def handle_connection(conn: socket.socket, agent_uid: int, broker_gid: int,
         conn.close()
 
 
-def serve_activated():
+def serve_activated() -> None:
     if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
         raise RuntimeError("Journal broker requires one systemd socket")
     listener = socket.socket(fileno=3)

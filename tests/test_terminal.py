@@ -3,7 +3,6 @@
 """Terminal broker and outbound control channel checks."""
 
 import array
-import base64
 import json
 import os
 import re
@@ -125,7 +124,7 @@ class TerminalTests(unittest.TestCase):
                 with mock.patch("sovagrid_agent.terminal_broker._peer_uid", return_value=os.getuid()):
                     try:
                         handle_connection(right, os.getuid(), os.getuid(), os.getgid(), home)
-                    except Exception as exc:
+                    except Exception:
                         import traceback
                         traceback.print_exc()
                         os._exit(2)

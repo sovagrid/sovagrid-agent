@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from collections.abc import Callable, Mapping, Sequence
+from typing import Protocol, TypedDict
 
 
 TIME_ZONE = re.compile(r"[A-Za-z0-9_.+-]+(?:/[A-Za-z0-9_.+-]+){0,4}\Z")
@@ -16,7 +18,21 @@ MAX_EPOCH = 253402300799  # 9999-12-31 UTC; protects JSON clients.
 MAX_OFFSET = 2**31 - 1
 
 
-def _time_status(run) -> tuple[bool | None, str | None, bool | None]:
+class ClockSnapshot(TypedDict):
+    system_utc_epoch: int
+    timezone: str | None
+    ntp_synchronized: bool | None
+    rtc_local_time: bool | None
+    rtc_utc_epoch: int | None
+    rtc_offset_seconds: int | None
+
+
+class TimeStatusRunner(Protocol):
+    def __call__(self, args: Sequence[str], *, capture_output: bool, text: bool,
+                 timeout: float, env: Mapping[str, str]) -> subprocess.CompletedProcess[str]: ...
+
+
+def _time_status(run: TimeStatusRunner) -> tuple[bool | None, str | None, bool | None]:
     try:
         result = run(["timedatectl", "show", "-p", "NTPSynchronized", "-p", "Timezone",
                       "-p", "LocalRTC", "--no-pager"], capture_output=True, text=True,
@@ -51,7 +67,8 @@ def _rtc_utc_epoch(sys_root: str) -> int | None:
     return value if 1 <= value <= MAX_EPOCH else None
 
 
-def snapshot(*, sys_root: str = "/sys", run=subprocess.run, time_fn=time.time) -> dict:
+def snapshot(*, sys_root: str = "/sys", run: TimeStatusRunner = subprocess.run,
+             time_fn: Callable[[], float] = time.time) -> ClockSnapshot:
     """Never change host time; unknown NTP/RTC values stay null, not false."""
     synchronized, timezone, rtc_local = _time_status(run)
     rtc = _rtc_utc_epoch(sys_root) if rtc_local is False else None

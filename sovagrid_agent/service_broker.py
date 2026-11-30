@@ -15,8 +15,10 @@ import socket
 import stat
 import struct
 import subprocess
-from typing import Callable
+from typing import Callable, Literal, cast
 
+from .systemd_types import SystemctlRunner
+from .results import ServiceResponse
 from .container_logs import MAX_RESPONSE_BYTES as CONTAINER_LOG_RESPONSE_BYTES
 from .container_logs import parameters as container_log_parameters
 from .container_log_broker import execute as read_container_logs
@@ -125,7 +127,7 @@ def _peer_identity(connection: socket.socket) -> tuple[int, int]:
     return pid, uid
 
 
-def _main_pid(agent_unit: str, runner: Callable) -> int | None:
+def _main_pid(agent_unit: str, runner: SystemctlRunner) -> int | None:
     """Read the root-owned systemd identity, not an Agent-writable PID file."""
     if agent_unit not in AGENT_UNITS.values():
         return None
@@ -146,7 +148,8 @@ def _main_pid(agent_unit: str, runner: Callable) -> int | None:
     return pid if pid <= 2**31 - 1 else None
 
 
-def _request(connection: socket.socket) -> tuple:
+def _request(connection: socket.socket) -> (tuple[str, str] | tuple[Literal["container_action"], str, str] |
+                                                    tuple[Literal["container_logs"], str, str, int]):
     connection.settimeout(3)
     data = bytearray()
     while b"\n" not in data and len(data) <= MAX_MESSAGE:
@@ -193,7 +196,7 @@ def _request(connection: socket.socket) -> tuple:
     return action, unit
 
 
-def _show_state(unit: str, runner: Callable) -> dict | None:
+def _show_state(unit: str, runner: SystemctlRunner) -> dict[str, str | None] | None:
     argv = [SYSTEMCTL, "--system", "--no-pager", "--no-ask-password", "--all",
             "--property=Id,LoadState,ActiveState,SubState", "show", unit]
     try:
@@ -220,7 +223,7 @@ def _show_state(unit: str, runner: Callable) -> dict | None:
             "sub_state": values["SubState"]}
 
 
-def _mutation_identity_safe(unit: str, runner: Callable) -> bool:
+def _mutation_identity_safe(unit: str, runner: SystemctlRunner) -> bool:
     """Resolve systemd aliases before an action could reach a protected unit."""
     argv = [SYSTEMCTL, "--system", "--no-pager", "--no-ask-password", "--all",
             "--property=Id,Names,LoadState", "show", unit]
@@ -253,8 +256,8 @@ def _mutation_identity_safe(unit: str, runner: Callable) -> bool:
 
 
 def execute(action: str, unit: str, policy: dict[str, frozenset[str]],
-            runner: Callable = subprocess.run,
-            pre_action_check: Callable[[], bool] | None = None) -> dict:
+            runner: SystemctlRunner = subprocess.run,
+            pre_action_check: Callable[[], bool] | None = None) -> ServiceResponse:
     validate_action_unit(action, unit)
     if action not in policy.get(unit, frozenset()):
         raise PermissionError("Service action denied")
@@ -290,13 +293,13 @@ def execute(action: str, unit: str, policy: dict[str, frozenset[str]],
           snapshot["active_state"] not in ("active", "inactive")) or \
             (action == "stop" and snapshot["active_state"] not in ("inactive", "failed")):
         result = "uncertain"
-    return {"action": action, "unit": unit, "result": result, **snapshot}
+    return cast(ServiceResponse, {"action": action, "unit": unit, "result": result, **snapshot})
 
 
 def handle_connection(connection: socket.socket, agent_uid: int, agent_unit: str,
                       policy_path: Path = POLICY_PATH,
                       enable_path: Path = ENABLE_PATH,
-                      runner: Callable = subprocess.run) -> None:
+                      runner: SystemctlRunner = subprocess.run) -> None:
     container_audit = None
     try:
         peer_pid, peer_uid = _peer_identity(connection)
@@ -310,37 +313,37 @@ def handle_connection(connection: socket.socket, agent_uid: int, agent_unit: str
             if policy_path != POLICY_PATH or enable_path != ENABLE_PATH:
                 raise PermissionError("Container logs require the host Agent socket")
             _operation, engine, ident, lines = request
-            public = read_container_logs(engine, ident, lines)
-            encoded = json.dumps(public, ensure_ascii=False,
+            logs_result = read_container_logs(engine, ident, lines)
+            encoded = json.dumps(logs_result, ensure_ascii=False,
                                  separators=(",", ":")).encode("utf-8") + b"\n"
             if len(encoded) > CONTAINER_LOG_RESPONSE_BYTES:
                 encoded = (b'{"state":"output_limited","exit_code":null,'
                            b'"output":"Container logs exceed the encoded response limit"}\n')
             connection.sendall(encoded)
         elif len(request) == 3:
-            _operation, action, ident = request
+            _action_operation, action, ident = request
             if action != "status":
                 container_audit = (action, ident, peer_pid)
             container_policy_path, container_enable_path = container_action_policy_paths_for_agent(agent_unit)
             policy = read_container_action_policy(container_policy_path, container_enable_path)
             if _main_pid(agent_unit, runner) != peer_pid:
                 return
-            public = execute_container_action(
+            action_result = execute_container_action(
                 action, ident, policy,
                 pre_action_check=lambda: _main_pid(agent_unit, runner) == peer_pid)
             if container_audit is not None:
                 logging.warning("Container action audit: action=%s id=%s peer_pid=%s result=%s",
-                                action, ident, peer_pid, public["result"])
-            connection.sendall(json.dumps(public, separators=(",", ":")).encode("ascii") + b"\n")
+                                action, ident, peer_pid, action_result["result"])
+            connection.sendall(json.dumps(action_result, separators=(",", ":")).encode("ascii") + b"\n")
         else:
             action, unit = request
-            policy = read_policy(policy_path, enable_path)
+            service_policy = read_policy(policy_path, enable_path)
             # Policy I/O and the systemd preflight can outlive an Agent restart.
             # Never execute for a connection whose original peer has ceased to
             # be the current systemd MainPID.
             if _main_pid(agent_unit, runner) != peer_pid:
                 return
-            response = execute(action, unit, policy, runner,
+            response = execute(action, unit, service_policy, runner,
                                pre_action_check=lambda: _main_pid(agent_unit, runner) == peer_pid)
             public = validate_response(response, action, unit)
             connection.sendall(json.dumps(public, separators=(",", ":")).encode("ascii") + b"\n")

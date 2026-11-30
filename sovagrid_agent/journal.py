@@ -7,6 +7,10 @@ from __future__ import annotations
 import re
 import json
 import socket
+from collections.abc import Mapping
+from typing import cast
+
+from .results import JobResult
 
 
 MARKER = "/usr/local/bin/sovagrid-journal-read"
@@ -16,7 +20,7 @@ MAX_LINES = 100
 SOCKET_PATH = "/run/sovagrid-journal/control.sock"
 
 
-def configured_units(config: dict) -> tuple[str, ...]:
+def configured_units(config: Mapping[str, object]) -> tuple[str, ...]:
     """Validate the independent, default-off local journal permission."""
     enabled = config.get("allow_systemd_journal", False)
     units = config.get("journal_units", [])
@@ -30,7 +34,7 @@ def configured_units(config: dict) -> tuple[str, ...]:
         raise ValueError("journal_units must be nonempty when journal access is enabled")
     if enabled and config.get("allow_remote_commands") is not True:
         raise ValueError("allow_systemd_journal requires allow_remote_commands")
-    return tuple(units) if enabled else ()
+    return tuple(cast(list[str], units)) if enabled else ()
 
 
 def parse_journal_request(command: str, units: tuple[str, ...] = ()) -> tuple[str, int] | None:
@@ -58,7 +62,7 @@ def journal_argv(unit: str, lines: int, units: tuple[str, ...]) -> list[str]:
             "--since=-24h", "--lines", str(lines), "--unit=" + unit]
 
 
-def request_broker(unit: str, lines: int, socket_path: str = SOCKET_PATH) -> dict:
+def request_broker(unit: str, lines: int, socket_path: str = SOCKET_PATH) -> JobResult:
     """Ask the socket-activated read-only broker; never launch journalctl here."""
     # Validate before connecting, even though the broker checks its own policy.
     journal_argv(unit, lines, (unit,))
@@ -82,4 +86,4 @@ def request_broker(unit: str, lines: int, socket_path: str = SOCKET_PATH) -> dic
              (type(value["exit_code"]) is not int or not -255 <= value["exit_code"] <= 255)) or
             not isinstance(value["output"], str) or len(value["output"].encode()) > 8192):
         raise ValueError("Invalid journal broker response")
-    return value
+    return cast(JobResult, value)

@@ -11,9 +11,81 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from typing import TypedDict
 
-from .clock import snapshot as clock_snapshot
-from .containers import read_agent_snapshot as container_snapshot
+from .clock import ClockSnapshot, TimeStatusRunner, snapshot as clock_snapshot
+from .containers import ContainerSnapshot, read_agent_snapshot as container_snapshot
+from .process_inventory import ProcessInfo
+
+
+class NetworkInterface(TypedDict):
+    name: str
+    rx_bytes: int
+    tx_bytes: int
+    rx_errors: int
+    tx_errors: int
+
+
+class FilesystemInfo(TypedDict):
+    mountpoint: str
+    fstype: str
+    total_bytes: int
+    available_bytes: int
+    used_percent: float
+    inodes_total: int
+    inodes_available: int
+    inodes_used_percent: float
+
+
+class DiskIO(TypedDict):
+    device: str
+    read_bytes: int
+    write_bytes: int
+
+
+class ServiceInfo(TypedDict):
+    name: str
+    active: str
+    sub: str
+
+
+class ServiceSnapshot(TypedDict):
+    failed_count: int
+    units: list[ServiceInfo]
+
+
+class MetricDetails(TypedDict, total=False):
+    journal_units: list[str]
+    interfaces: list[NetworkInterface]
+    filesystems: list[FilesystemInfo]
+    filesystems_truncated: bool
+    load5: float
+    load15: float
+    clock: ClockSnapshot
+    cpu_times: dict[str, float]
+    pressure: dict[str, dict[str, dict[str, float]]]
+    swap: dict[str, float]
+    processes: dict[str, int]
+    top_processes: list[ProcessInfo]
+    disk_io: list[DiskIO]
+    services: ServiceSnapshot
+    containers: ContainerSnapshot
+
+
+class MetricSample(TypedDict):
+    collected_at: int
+    cpu_percent: float
+    memory_percent: float
+    disk_percent: float
+    network_rx_bytes: int
+    network_tx_bytes: int
+    load1: float
+    uptime_seconds: int
+    memory_total_bytes: int
+    memory_available_bytes: int
+    disk_total_bytes: int
+    disk_available_bytes: int
+    details: MetricDetails
 
 # Only call statvfs on filesystem types normally backed by local block or
 # memory storage. Network and FUSE mounts can block the entire polling loop.
@@ -43,7 +115,7 @@ def cpu_percent(before: tuple[int, ...], after: tuple[int, ...]) -> float:
     return round(max(0.0, min(100.0, 100.0 * (total - idle) / total)), 2) if total > 0 else 0.0
 
 
-def cpu_times_percent(before: tuple[int, ...], after: tuple[int, ...]) -> dict | None:
+def cpu_times_percent(before: tuple[int, ...], after: tuple[int, ...]) -> dict[str, float] | None:
     """Share of CPU time spent waiting for I/O or taken by the hypervisor."""
     if len(before) < 4 or len(after) < 4:
         return None
@@ -60,7 +132,7 @@ _PRESSURE_MODES = {"cpu": ("some",), "memory": ("some", "full"), "io": ("some", 
 _PRESSURE_AVERAGES = ("avg10", "avg60", "avg300")
 
 
-def pressure(proc_root: str = "/proc") -> dict | None:
+def pressure(proc_root: str = "/proc") -> dict[str, dict[str, dict[str, float]]] | None:
     """Read a fixed set of PSI counters; malformed or absent files are omitted."""
     result = {}
     for resource, modes in _PRESSURE_MODES.items():
@@ -110,7 +182,7 @@ def memory(proc_root: str = "/proc") -> tuple[int, int, float]:
     return total, available, max(0.0, min(100.0, used_percent))
 
 
-def swap(proc_root: str = "/proc") -> dict | None:
+def swap(proc_root: str = "/proc") -> dict[str, float] | None:
     values = memory_info(proc_root)
     if "SwapTotal" not in values or "SwapFree" not in values:
         return None
@@ -128,8 +200,8 @@ def disk(path: str = "/") -> tuple[int, int, float]:
     return total, available, max(0.0, min(100.0, used_percent))
 
 
-def network_interfaces(proc_root: str = "/proc") -> list[dict]:
-    items = []
+def network_interfaces(proc_root: str = "/proc") -> list[NetworkInterface]:
+    items: list[NetworkInterface] = []
     for line in (Path(proc_root) / "net" / "dev").read_text().splitlines()[2:]:
         if ":" not in line:
             continue
@@ -186,8 +258,8 @@ def local_mount_type(path: str, proc_root: str = "/proc") -> str | None:
     return fstype if fstype in LOCAL_FS_TYPES else None
 
 
-def _filesystem_inventory(proc_root: str = "/proc") -> tuple[list[dict], bool]:
-    items = []
+def _filesystem_inventory(proc_root: str = "/proc") -> tuple[list[FilesystemInfo], bool]:
+    items: list[FilesystemInfo] = []
     seen = set()
     truncated = False
     # Later mountinfo entries can cover earlier mounts at the same path.
@@ -224,11 +296,11 @@ def _filesystem_inventory(proc_root: str = "/proc") -> tuple[list[dict], bool]:
     return sorted(items, key=lambda item: (item["mountpoint"] != "/", item["mountpoint"]))[:16], truncated
 
 
-def filesystems(proc_root: str = "/proc") -> list[dict]:
+def filesystems(proc_root: str = "/proc") -> list[FilesystemInfo]:
     return _filesystem_inventory(proc_root)[0]
 
 
-def processes(proc_root: str = "/proc") -> dict | None:
+def processes(proc_root: str = "/proc") -> dict[str, int] | None:
     values = {}
     for line in (Path(proc_root) / "stat").read_text().splitlines():
         fields = line.split()
@@ -239,13 +311,13 @@ def processes(proc_root: str = "/proc") -> dict | None:
     return {"running": values["procs_running"], "blocked": values["procs_blocked"]}
 
 
-def top_processes(proc_root: str = "/proc", page_size: int | None = None) -> list[dict] | None:
+def top_processes(proc_root: str = "/proc", page_size: int | None = None) -> list[ProcessInfo] | None:
     """Return a small RSS snapshot without reading cmdline, environ, or paths."""
     if page_size is None:
         page_size = os.sysconf("SC_PAGE_SIZE")
     try:
         entries = (Path(proc_root)).iterdir()
-        items = []
+        items: list[ProcessInfo] = []
         for entry in entries:
             if not entry.name.isascii() or not entry.name.isdecimal():
                 continue
@@ -278,11 +350,11 @@ def top_processes(proc_root: str = "/proc", page_size: int | None = None) -> lis
     return sorted(items, key=lambda item: (-item["rss_bytes"], item["pid"]))[:10]
 
 
-def disk_io(sys_root: str = "/sys") -> list[dict]:
+def disk_io(sys_root: str = "/sys") -> list[DiskIO]:
     block = Path(sys_root) / "block"
     if not block.exists():
         return []
-    items = []
+    items: list[DiskIO] = []
     for path in sorted(block.iterdir(), key=lambda item: item.name):
         if path.name.startswith(("loop", "ram", "fd", "sr")) or not 1 <= len(path.name) <= 64 or not path.name.isprintable():
             continue
@@ -299,7 +371,7 @@ def disk_io(sys_root: str = "/sys") -> list[dict]:
     return items
 
 
-def services(run=subprocess.run) -> dict | None:
+def services(run: TimeStatusRunner = subprocess.run) -> ServiceSnapshot | None:
     """Small, read-only systemd inventory; never block metric delivery on D-Bus."""
     try:
         result = run(["systemctl", "list-units", "--type=service", "--all", "--plain",
@@ -309,7 +381,7 @@ def services(run=subprocess.run) -> dict | None:
         return None
     if result.returncode != 0 or len(result.stdout) > 131072:
         return None
-    selected = []
+    selected: list[ServiceInfo] = []
     failed_count = 0
     seen = set()
     for line in result.stdout.splitlines():
@@ -333,17 +405,21 @@ def services(run=subprocess.run) -> dict | None:
     return {"failed_count": failed_count, "units": selected[:16]}
 
 
-def _trim_details(details: dict) -> None:
+def _trim_details(details: MetricDetails) -> None:
     """Keep Hub's bounded metrics payload while retaining completeness evidence."""
     while len(json.dumps(details, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 12000:
-        for key in ("filesystems", "interfaces", "disk_io", "top_processes"):
-            if details.get(key):
-                details[key].pop()
+        for key, items in (("filesystems", details.get("filesystems")),
+                           ("interfaces", details.get("interfaces")),
+                           ("disk_io", details.get("disk_io")),
+                           ("top_processes", details.get("top_processes"))):
+            if items:
+                items.pop()
                 if key == "filesystems":
                     details["filesystems_truncated"] = True
                 break
         else:
-            engines = details.get("containers", {}).get("engines", [])
+            containers = details.get("containers")
+            engines = containers["engines"] if containers else []
             fullest = max(engines, key=lambda item: len(item["containers"]), default=None)
             if fullest is not None and fullest["containers"]:
                 fullest["containers"].pop()
@@ -353,7 +429,8 @@ def _trim_details(details: dict) -> None:
                 break
 
 
-def collect(sample_seconds: float = 0.25, proc_root: str = "/proc", disk_path: str = "/", sys_root: str = "/sys") -> dict:
+def collect(sample_seconds: float = 0.25, proc_root: str = "/proc",
+            disk_path: str = "/", sys_root: str = "/sys") -> MetricSample:
     before = cpu_snapshot(proc_root)
     time.sleep(sample_seconds)
     after = cpu_snapshot(proc_root)
@@ -365,7 +442,7 @@ def collect(sample_seconds: float = 0.25, proc_root: str = "/proc", disk_path: s
     uptime = float((Path(proc_root) / "uptime").read_text().split()[0])
     load1, load5, load15 = os.getloadavg()
     filesystem_items, filesystems_truncated = _filesystem_inventory(proc_root)
-    details = {"interfaces": interfaces, "filesystems": filesystem_items,
+    details: MetricDetails = {"interfaces": interfaces, "filesystems": filesystem_items,
                "filesystems_truncated": filesystems_truncated,
                "load5": round(load5, 3), "load15": round(load15, 3),
                "clock": clock_snapshot(sys_root=sys_root)}

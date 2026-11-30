@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import base64
+import binascii
+from typing import TypeGuard, cast
 import ipaddress
 import json
 import re
@@ -39,7 +41,7 @@ APPLY_FIELDS = {"target", "action", "generation", "config_sha256",
 
 
 def _awg_patch(value: object, *, complete: bool = False,
-               canonical: bool = True) -> bool:
+               canonical: bool = True) -> TypeGuard[dict[str, str]]:
     if (not isinstance(value, dict) or not value or
             set(value) - (AWG_NUMBERS | AWG_RANGES) or
             (complete and set(value) != AWG_NUMBERS | AWG_RANGES)):
@@ -61,7 +63,7 @@ def _key(value: str) -> bool:
         return False
     try:
         raw = base64.urlsafe_b64decode(value + "=")
-    except (ValueError, base64.binascii.Error):
+    except (ValueError, binascii.Error):
         return False
     return (len(raw) == 65 and raw[0] == 4 and
             base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") == value)
@@ -131,7 +133,7 @@ def command_argv(command: str) -> list[str] | None:
     raise ValueError("Invalid Amnezia broker command")
 
 
-def _unique_pairs(pairs):
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -140,12 +142,12 @@ def _unique_pairs(pairs):
     return result
 
 
-def _binary(value, minimum: int, maximum: int, *, point: bool = False) -> bool:
+def _binary(value: object, minimum: int, maximum: int, *, point: bool = False) -> bool:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
         return False
     try:
         raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-    except (ValueError, base64.binascii.Error):
+    except (ValueError, binascii.Error):
         return False
     return (minimum <= len(raw) <= maximum and
             (not point or raw[0] == 4) and
@@ -160,11 +162,12 @@ def _envelope(value: object) -> bool:
             _binary(value["ciphertext"], 17, 4096))
 
 
-def _settings_preview(value: dict, target: str) -> bool:
+def _settings_preview(value: dict[str, object], target: str) -> bool:
     if set(value) != PREVIEW_FIELDS or value["target"] != target:
         return False
     for field in ("container_id", "config_sha256", "table_sha256"):
-        if not isinstance(value[field], str) or not re.fullmatch(r"[0-9a-f]{64}", value[field]):
+        digest = value[field]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             return False
     if not isinstance(value["image_id"], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", value["image_id"]):
         return False
@@ -174,9 +177,10 @@ def _settings_preview(value: dict, target: str) -> bool:
     for field, maximum in (("generation", 1_000_000_000), ("listen_port", 65535),
                            ("configured_clients", 2048), ("managed_clients", 2048),
                            ("external_clients", 2048)):
-        if type(value[field]) is not int or not 0 <= value[field] <= maximum:
+        number = value[field]
+        if type(number) is not int or not 0 <= number <= maximum:
             return False
-    if (value["listen_port"] == 0 or value["managed_clients"] + value["external_clients"] !=
+    if (value["listen_port"] == 0 or cast(int, value["managed_clients"]) + cast(int, value["external_clients"]) !=
             value["configured_clients"]):
         return False
     try:
@@ -212,12 +216,13 @@ def _settings_preview(value: dict, target: str) -> bool:
             (AWG_NUMBERS | AWG_RANGES <= set(parameters) and value["header_protection_key_present"]))
 
 
-def _settings_plan(value: dict, target: str) -> bool:
+def _settings_plan(value: dict[str, object], target: str) -> bool:
     if set(value) != PLAN_FIELDS or target != "awg2" or value["target"] != target:
         return False
     for field in ("container_id", "config_sha256", "table_sha256",
                   "proposed_config_sha256"):
-        if not isinstance(value[field], str) or not re.fullmatch(r"[0-9a-f]{64}", value[field]):
+        digest = value[field]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             return False
     if (not isinstance(value["image_id"], str) or
             not re.fullmatch(r"sha256:[0-9a-f]{64}", value["image_id"]) or
@@ -240,7 +245,7 @@ def _settings_plan(value: dict, target: str) -> bool:
                 value["apply_supported"] is (value["configured_clients"] == 0))
 
 
-def _settings_intent(value: dict, target: str) -> bool:
+def _settings_intent(value: dict[str, object], target: str) -> bool:
     if (target != "awg2" or set(value) != INTENT_FIELDS or
             value["target"] != target or value["action"] != "settings_intent" or
             not _confirmation(value["confirmation_id"]) or
@@ -263,7 +268,7 @@ def _settings_intent(value: dict, target: str) -> bool:
     return True
 
 
-def _settings_apply(value: dict, target: str) -> bool:
+def _settings_apply(value: dict[str, object], target: str) -> bool:
     return bool(target == "awg2" and set(value) == APPLY_FIELDS and
                 value["target"] == target and value["action"] == "settings_updated" and
                 type(value["generation"]) is int and

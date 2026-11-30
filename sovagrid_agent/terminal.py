@@ -22,13 +22,21 @@ import uuid
 
 from .terminal_broker import SOCKET_PATH
 from .terminal_policy import terminal_poll_allowed
+from collections.abc import Mapping
+from typing import TYPE_CHECKING
+
+from .client_types import AgentConfig
+from .file_types import FileQuiescence
+
+if TYPE_CHECKING:
+    from .agent import HubClient
 
 
 def _encoded(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
 
 
-def _decoded(value: str) -> bytes:
+def _decoded(value: object) -> bytes:
     if not isinstance(value, str) or not value or len(value) > 5462:
         raise ValueError("Invalid terminal frame")
     if any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" for char in value):
@@ -40,7 +48,7 @@ def _decoded(value: str) -> bytes:
     return raw
 
 
-def open_local_pty(cols: int, rows: int, socket_path: str = SOCKET_PATH) -> tuple[socket.socket, int]:
+def open_local_pty(cols: object, rows: object, socket_path: str = SOCKET_PATH) -> tuple[socket.socket, int]:
     if (type(cols) is not int or not 20 <= cols <= 300
             or type(rows) is not int or not 10 <= rows <= 120):
         raise ValueError("Invalid terminal size")
@@ -67,7 +75,8 @@ def open_local_pty(cols: int, rows: int, socket_path: str = SOCKET_PATH) -> tupl
         raise
 
 
-def _request_with_retry(client, method: str, path: str, payload: dict | None = None):
+def _request_with_retry(client: HubClient, method: str, path: str,
+                        payload: Mapping[str, object] | None = None) -> dict[str, object]:
     deadline = time.monotonic() + 15
     while True:
         try:
@@ -80,14 +89,19 @@ def _request_with_retry(client, method: str, path: str, payload: dict | None = N
             time.sleep(1)
 
 
-def _control_loop(client, base: str, master: int, stop: threading.Event):
+def _control_loop(client: HubClient, base: str, master: int, stop: threading.Event) -> None:
     after = 0
     while not stop.is_set():
         try:
             result = _request_with_retry(client, "GET", f"{base}/controls?after={after}")
             if result.get("state") == "closed":
                 break
-            for event in result.get("events", []):
+            events = result.get("events", [])
+            if not isinstance(events, list):
+                raise ValueError("Invalid terminal controls")
+            for event in events:
+                if not isinstance(event, dict):
+                    raise ValueError("Invalid terminal control event")
                 seq = event.get("seq")
                 if type(seq) is not int or seq != after + 1:
                     raise ValueError("Invalid terminal control sequence")
@@ -116,7 +130,8 @@ def _control_loop(client, base: str, master: int, stop: threading.Event):
     stop.set()
 
 
-def run_session(client, session: dict, socket_path: str = SOCKET_PATH):
+def run_session(client: HubClient, session: Mapping[str, object],
+                socket_path: str = SOCKET_PATH) -> None:
     session_id = session.get("id")
     try:
         if not isinstance(session_id, str) or str(uuid.UUID(session_id)) != session_id:
@@ -137,7 +152,7 @@ def run_session(client, session: dict, socket_path: str = SOCKET_PATH):
         sequence = 0
         broker_closed_at = None
         while not stop.is_set():
-            readable, _, _ = select.select([master, conn], [], [], 0.5)
+            readable, _, _ = select.select([master, conn.fileno()], [], [], 0.5)
             if master in readable:
                 try:
                     chunk = os.read(master, 4096)
@@ -148,7 +163,7 @@ def run_session(client, session: dict, socket_path: str = SOCKET_PATH):
                 sequence += 1
                 _request_with_retry(client, "POST", base + "/output",
                                     {"seq": sequence, "data": _encoded(chunk)})
-            if conn in readable:
+            if conn.fileno() in readable:
                 # The broker closes this socket when the shell exits. Drain
                 # the PTY for a brief grace period before reporting exit.
                 if broker_closed_at is None:
@@ -171,7 +186,8 @@ def run_session(client, session: dict, socket_path: str = SOCKET_PATH):
             pass
 
 
-def terminal_loop(config: dict, client, quiescence=None):
+def terminal_loop(config: AgentConfig, client: HubClient,
+                  quiescence: FileQuiescence | None = None) -> None:
     """A dedicated poller counts a fetched PTY until its session exits."""
     if not terminal_poll_allowed(config):
         return
@@ -181,6 +197,8 @@ def terminal_loop(config: dict, client, quiescence=None):
                 response = client.request("GET", f"/api/v1/servers/{client.server_id}/terminal/next")
                 session = response.get("session")
                 if session is not None:
+                    if not isinstance(session, dict):
+                        raise ValueError("Invalid terminal session")
                     run_session(client, session, config.get("terminal_socket", SOCKET_PATH))
         except (OSError, ValueError, urllib.error.HTTPError):
             logging.warning("Terminal poll failed; retrying")

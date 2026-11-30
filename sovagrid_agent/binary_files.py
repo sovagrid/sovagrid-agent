@@ -9,6 +9,7 @@ Agent restarts discard them. Neither file bytes nor names enter Agent logs.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import os
 import re
@@ -16,8 +17,10 @@ import stat
 import threading
 import time
 import uuid
+from typing import TypeGuard
 
 from .files import FileError, _components, _open_directory, _NOFOLLOW
+from .file_types import FileRequest, FileResponse, UploadSession
 
 MAX_BINARY_BYTES = 4 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024
@@ -25,26 +28,26 @@ CHUNK_BYTES = 64 * 1024
 MAX_SESSIONS = 4
 SESSION_TTL = 600
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
-_sessions: dict[str, dict] = {}
+_sessions: dict[str, UploadSession] = {}
 _lock = threading.RLock()
 
 
-def _valid_uuid(value):
+def _valid_uuid(value: object) -> TypeGuard[str]:
     try:
         return isinstance(value, str) and str(uuid.UUID(value)) == value
     except (ValueError, AttributeError):
         return False
 
 
-def _snapshot(info):
+def _snapshot(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
 
 
-def _etag(info):
+def _etag(info: os.stat_result) -> str:
     return hashlib.sha256(":".join(map(str, _snapshot(info))).encode("ascii")).hexdigest()
 
 
-def _file(root: str, parts: list[str]):
+def _file(root: str, parts: list[str]) -> tuple[int, int, os.stat_result]:
     parent = _open_directory(root, parts[:-1])
     try:
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW, dir_fd=parent)
@@ -63,28 +66,28 @@ def _file(root: str, parts: list[str]):
         raise
 
 
-def _close(parent: int, fd: int):
+def _close(parent: int, fd: int) -> None:
     os.close(fd)
     os.close(parent)
 
 
-def _decode(value):
+def _decode(value: object) -> bytes:
     if not isinstance(value, str) or len(value) > 87382 or not re.fullmatch(r"[A-Za-z0-9_-]*", value):
         raise FileError("invalid_content")
     try:
         data = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-    except (ValueError, base64.binascii.Error) as exc:
+    except (ValueError, binascii.Error) as exc:
         raise FileError("invalid_content") from exc
     if len(data) > CHUNK_BYTES or base64.urlsafe_b64encode(data).decode("ascii").rstrip("=") != value:
         raise FileError("invalid_content")
     return data
 
 
-def _encode(value: bytes):
+def _encode(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
 
 
-def _target_at(parent: int, name: str, expected_etag):
+def _target_at(parent: int, name: str, expected_etag: str | None) -> int:
     parent_info = os.fstat(parent)
     if parent_info.st_uid != os.geteuid() or parent_info.st_mode & 0o022:
         raise FileError("denied")
@@ -109,7 +112,7 @@ def _target_at(parent: int, name: str, expected_etag):
         os.close(fd)
 
 
-def _target(root: str, parts: list[str], expected_etag):
+def _target(root: str, parts: list[str], expected_etag: str | None) -> tuple[int, int]:
     parent = _open_directory(root, parts[:-1])
     try:
         return parent, _target_at(parent, parts[-1], expected_etag)
@@ -118,7 +121,7 @@ def _target(root: str, parts: list[str], expected_etag):
         raise
 
 
-def _purge():
+def _purge() -> None:
     cutoff = time.monotonic() - SESSION_TTL
     for key, value in list(_sessions.items()):
         if value["touched"] < cutoff:
@@ -132,7 +135,7 @@ def active_upload_sessions() -> int:
         return len(_sessions)
 
 
-def operate_binary(roots: dict[str, str], request: dict) -> dict:
+def operate_binary(roots: dict[str, str], request: FileRequest) -> FileResponse:
     action = request["action"]
     fields = {
         "binary_info": {"action", "root", "path"},
@@ -184,9 +187,9 @@ def operate_binary(roots: dict[str, str], request: dict) -> dict:
             finally:
                 _close(parent, fd)
         if action == "upload_begin":
-            size, digest, etag = request["size"], request["sha256"], request["etag"]
+            size, expected_digest, etag = request["size"], request["sha256"], request["etag"]
             if (type(size) is not int or not 0 <= size <= MAX_BINARY_BYTES or
-                    not isinstance(digest, str) or not _HEX.fullmatch(digest) or
+                    not isinstance(expected_digest, str) or not _HEX.fullmatch(expected_digest) or
                     (etag is not None and (not isinstance(etag, str) or not _HEX.fullmatch(etag)))):
                 raise FileError("invalid_request")
             parent, _ = _target(roots[root], parts, etag)
@@ -196,12 +199,13 @@ def operate_binary(roots: dict[str, str], request: dict) -> dict:
                 if len(_sessions) >= MAX_SESSIONS:
                     raise FileError("busy")
                 upload_id = str(uuid.uuid4())
-                _sessions[upload_id] = {"root": root, "path": path, "size": size, "sha256": digest,
+                _sessions[upload_id] = {"root": root, "path": path, "size": size, "sha256": expected_digest,
                                         "etag": etag, "data": bytearray(), "touched": time.monotonic()}
             return {"upload_id": upload_id, "size": size}
-        upload_id = request.get("upload_id")
-        if not _valid_uuid(upload_id):
+        requested_upload = request.get("upload_id")
+        if not _valid_uuid(requested_upload):
             raise FileError("invalid_request")
+        upload_id = requested_upload
         with _lock:
             _purge()
             session = _sessions.get(upload_id)

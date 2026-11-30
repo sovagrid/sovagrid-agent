@@ -239,7 +239,8 @@ class ProbeTests(unittest.TestCase):
                 self.assert_size = size
                 if not self.data:
                     raise AssertionError("Body read")
-                value = bytes(self.data[:size]); del self.data[:size]
+                value = bytes(self.data[:size])
+                del self.data[:size]
                 return value
         trap = Trap()
         self.assertEqual(_read_status(trap, time.monotonic() + 1), 200)
@@ -608,7 +609,8 @@ class WorkerTests(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertTrue(ready.exists(), "Helper never entered DNS")
                 child_pid = int(pidfile.read_text())
-                parent.kill(); parent.wait(timeout=2)
+                parent.kill()
+                parent.wait(timeout=2)
                 until = time.monotonic() + 3
                 while time.monotonic() < until:
                     stat = Path(f"/proc/{child_pid}/stat")
@@ -619,7 +621,8 @@ class WorkerTests(unittest.TestCase):
                     self.fail("Helper survived Agent death")
             finally:
                 if parent.poll() is None:
-                    parent.kill(); parent.wait(timeout=2)
+                    parent.kill()
+                    parent.wait(timeout=2)
                 if child_pid:
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(child_pid, signal.SIGKILL)

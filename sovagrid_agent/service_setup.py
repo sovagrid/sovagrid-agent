@@ -19,12 +19,48 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable, Iterator
+from typing import Iterator, TypedDict
+
 import uuid
 
 from .service_broker import parse_policy
 from .service_control import LOCAL_SOCKET_PATH, protected_mutation_unit, unique_pairs
 from .terminal_policy import validate_terminal_permission_mode
+
+from .systemd_types import SystemctlRunner
+
+
+class SetupSnapshot(TypedDict):
+    state_revision: str
+    armed: dict[str, bool]
+    config_exists: dict[str, bool]
+    sockets: dict[str, tuple[str, str]]
+    files: dict[str, FileState | None]
+
+
+class SetupProfile(TypedDict):
+    armed: bool
+    policy_status: str
+    policy: dict[str, list[str]] | None
+    socket: tuple[str, str]
+
+
+class SetupPlan(TypedDict):
+    profile: str
+    install_units: list[str]
+    change_policy: bool
+    enable_socket: bool
+    configure_local_agent: bool
+
+
+class SetupPreview(TypedDict, total=False):
+    state_revision: str
+    armed: bool
+    sockets: dict[str, tuple[str, str]]
+    profiles: dict[str, SetupProfile]
+    policy_status: str
+    policy: dict[str, list[str]] | None
+    plan: SetupPlan
 
 
 PROFILES = {
@@ -148,8 +184,8 @@ def _local_agent_config(raw: bytes) -> bytes:
 
 
 class ServiceSetup:
-    def __init__(self, *, paths: Paths = Paths(), runner: Callable = subprocess.run,
-                 require_root: bool = True, local_gid: int | None = None):
+    def __init__(self, *, paths: Paths = Paths(), runner: SystemctlRunner = subprocess.run,
+                 require_root: bool = True, local_gid: int | None = None) -> None:
         self.paths = paths
         self.runner = runner
         self.owner = 0 if require_root else os.geteuid()
@@ -264,7 +300,7 @@ class ServiceSetup:
         active = self._systemctl("is-active", unit, status=True)
         return enabled or "unavailable", active or "unavailable"
 
-    def _snapshot(self) -> dict:
+    def _snapshot(self) -> SetupSnapshot:
         self._dir(self.paths.units, private=False)
         config_exists = {"default": self._dir(self.paths.config, private=True, missing_ok=True),
                          "local": self._dir(self.paths.local_policy, private=True, missing_ok=True)}
@@ -294,17 +330,18 @@ class ServiceSetup:
         revision = hashlib.sha256(json.dumps({"files": serial, "sockets": sockets,
                                                "config_exists": config_exists},
                                               sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        armed = {profile: files[("" if profile == "default" else "local_") + "marker"] is not None and
-                 files[("" if profile == "default" else "local_") + "marker"].content == b"enabled\n"
-                 for profile in PROFILES}
+        armed = {}
+        for profile in PROFILES:
+            marker = files[("" if profile == "default" else "local_") + "marker"]
+            armed[profile] = marker is not None and marker.content == b"enabled\n"
         return {"state_revision": revision, "armed": armed, "config_exists": config_exists,
                 "sockets": sockets, "files": files}
 
-    def preview(self, profile: str | None = None, policy_raw: bytes | None = None) -> dict:
+    def preview(self, profile: str | None = None, policy_raw: bytes | None = None) -> SetupPreview:
         if profile is not None and profile not in PROFILES:
             raise SetupError("INVALID_PROFILE")
         state = self._snapshot()
-        profiles = {}
+        profiles: dict[str, SetupProfile] = {}
         for name in PROFILES:
             current = state["files"][("" if name == "default" else "local_") + "policy"]
             try:
@@ -319,7 +356,7 @@ class ServiceSetup:
                                          if policy is not None else None),
                               "socket": state["sockets"][name]}
         selected = profile or "default"
-        public = {"state_revision": state["state_revision"], "armed": state["armed"][selected],
+        public: SetupPreview = {"state_revision": state["state_revision"], "armed": state["armed"][selected],
                   "sockets": state["sockets"], "profiles": profiles,
                   "policy_status": profiles[selected]["policy_status"],
                   "policy": profiles[selected]["policy"]}
@@ -329,15 +366,15 @@ class ServiceSetup:
             _, canonical = _canonical_policy(policy_raw)
             self._arm_precheck(state, profile)
             current = state["files"][("" if profile == "default" else "local_") + "policy"]
+            local_config = state["files"]["local_agent_config"]
             public["plan"] = {"profile": profile,
                               "install_units": [unit for unit in unit_content(profile)
                                                 if state["files"][unit] is None],
                               "change_policy": current is None or current.content != canonical,
                               "enable_socket": state["sockets"][profile] != ("enabled", "active"),
                               "configure_local_agent": profile == "local" and
-                              state["files"]["local_agent_config"] is not None and
-                              _local_agent_config(state["files"]["local_agent_config"].content) !=
-                              state["files"]["local_agent_config"].content}
+                              local_config is not None and
+                              _local_agent_config(local_config.content) != local_config.content}
         return public
 
     @contextmanager
@@ -363,7 +400,7 @@ class ServiceSetup:
         finally:
             os.close(fd)
 
-    def _expect(self, expected: str) -> dict:
+    def _expect(self, expected: str) -> SetupSnapshot:
         if not isinstance(expected, str) or not HEX.fullmatch(expected):
             raise SetupError("INVALID_EXPECTED_STATE")
         state = self._snapshot()
@@ -417,7 +454,7 @@ class ServiceSetup:
         except OSError as exc:
             raise SetupError("UNSAFE_CODE_TREE") from exc
 
-    def _arm_precheck(self, before: dict, profile: str) -> None:
+    def _arm_precheck(self, before: SetupSnapshot, profile: str) -> None:
         self._code_tree(profile)
         for unit, content in unit_content(profile).items():
             old = before["files"][unit]
@@ -434,7 +471,7 @@ class ServiceSetup:
             if self._systemctl("is-active", "sovagrid-agent-local.service", status=True) != "active":
                 raise SetupError("LOCAL_AGENT_INACTIVE")
 
-    def _restore_files(self, before: dict, profiles: set[str]) -> None:
+    def _restore_files(self, before: SetupSnapshot, profiles: set[str]) -> None:
         for profile in profiles:
             self._ensure_config_dir(profile)
             path = self._policy_dir(profile)
@@ -459,9 +496,9 @@ class ServiceSetup:
         if "local" in profiles:
             old = before["files"]["local_agent_config"]
             if old is not None:
-                current = self._file(self.paths.local_config, 0o640,
+                current_file = self._file(self.paths.local_config, 0o640,
                                      group=self._local_gid(), maximum=8192)
-                if current is None or current.content != old.content:
+                if current_file is None or current_file.content != old.content:
                     self._atomic(self.paths.local_config, old.content, old.mode,
                                  group=old.group)
                     self._systemctl("restart", "sovagrid-agent-local.service")
@@ -492,7 +529,7 @@ class ServiceSetup:
                 path.rmdir()
                 _fsync_dir(path.parent)
 
-    def arm(self, profile: str, policy_raw: bytes, expected: str) -> dict:
+    def arm(self, profile: str, policy_raw: bytes, expected: str) -> SetupPreview:
         if profile not in PROFILES:
             raise SetupError("INVALID_PROFILE")
         _, canonical = _canonical_policy(policy_raw)
@@ -510,6 +547,8 @@ class ServiceSetup:
                 self._systemctl("daemon-reload")
                 if profile == "local":
                     old_config = before["files"]["local_agent_config"]
+                    if old_config is None:
+                        raise SetupError("LOCAL_AGENT_MISSING")
                     desired = _local_agent_config(old_config.content)
                     if desired != old_config.content:
                         need_current = self._file(self.paths.local_config, 0o640,
@@ -535,7 +574,7 @@ class ServiceSetup:
                     raise SetupError("ROLLBACK_INCOMPLETE") from rollback
                 raise SetupError("ARM_FAILED") from exc
 
-    def disarm(self, expected: str, profile: str = "default") -> dict:
+    def disarm(self, expected: str, profile: str = "default") -> SetupPreview:
         if profile not in (*PROFILES, "all"):
             raise SetupError("INVALID_PROFILE")
         targets = set(PROFILES) if profile == "all" else {profile}

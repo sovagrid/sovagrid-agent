@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import base64
+import binascii
 import contextlib
 import logging
 import os
@@ -28,9 +29,14 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from collections.abc import Callable, Iterator, Mapping
+from typing import IO, cast
+from email.message import Message
 from urllib.parse import urlsplit
 
-from .metrics import collect
+from .metrics import MetricSample, collect
+from .client_types import AgentConfig, CommandJob, HubOpener, HubResponse
+from .results import JobResult
 from .vpn_inventory import read_snapshot as read_vpn_inventory
 from .children import reserved as _reserved_children
 from .files import validate_roots
@@ -87,13 +93,13 @@ class AgentQuiescence:
 
     KINDS = ("job", "file", "terminal", "check")
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._condition = threading.Condition()
         self._paused = False
         self._active = {kind: 0 for kind in self.KINDS}
 
     @contextlib.contextmanager
-    def operation(self, kind: str, *, block: bool = True):
+    def operation(self, kind: str, *, block: bool = True) -> Iterator[bool]:
         if kind not in self._active:
             raise ValueError("Invalid Agent operation kind")
         with self._condition:
@@ -113,7 +119,7 @@ class AgentQuiescence:
                 self._condition.notify_all()
 
     def pause_until_idle(self, timeout: float = QUIESCE_WAIT_SECONDS,
-                         cancelled=None) -> bool:
+                         cancelled: Callable[[], bool] | None = None) -> bool:
         from .binary_files import active_upload_sessions
 
         deadline = time.monotonic() + timeout
@@ -199,7 +205,7 @@ class AgentQuiescenceServer:
     the stop is confirmed. This server alone never authorizes an update.
     """
 
-    def __init__(self, gate: AgentQuiescence, path: str = QUIESCE_SOCKET):
+    def __init__(self, gate: AgentQuiescence, path: str = QUIESCE_SOCKET) -> None:
         self.gate = gate
         self.path = Path(path)
         self.epoch = secrets.token_hex(16)
@@ -380,7 +386,7 @@ def _vpn_command_argv(command: str) -> list[str] | None:
             raise ValueError("Invalid VPN broker route")
         try:
             raw_key = base64.urlsafe_b64decode(argv[4] + "=")
-        except (ValueError, base64.binascii.Error) as exc:
+        except (ValueError, binascii.Error) as exc:
             raise ValueError("Invalid VPN broker key") from exc
         if (len(raw_key) != 65 or raw_key[0] != 4
                 or base64.urlsafe_b64encode(raw_key).decode("ascii").rstrip("=") != argv[4]):
@@ -416,7 +422,7 @@ def _command_plan(command: str, timeout_seconds: int,
 
 def _sealed_envelope(output: str) -> str | None:
     """Return a canonical ciphertext envelope, rejecting extra or duplicate fields."""
-    def unique_pairs(pairs):
+    def unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result = {}
         for key, value in pairs:
             if key in result:
@@ -441,7 +447,7 @@ def _sealed_envelope(output: str) -> str | None:
             return None
         try:
             raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
-        except (ValueError, base64.binascii.Error):
+        except (ValueError, binascii.Error):
             return None
         if (not minimum <= len(raw) <= maximum
                 or base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != encoded
@@ -450,7 +456,7 @@ def _sealed_envelope(output: str) -> str | None:
     return json.dumps({field: value[field] for field in fields}, separators=(",", ":"))
 
 
-def _request_owned_vpn_broker(argv: list[str], *, amnezia: bool = False) -> dict:
+def _request_owned_vpn_broker(argv: list[str], *, amnezia: bool = False) -> JobResult:
     """Send a validated operation from the Agent MainPID, never a shell child."""
     helper = _AMNEZIA_HELPER if amnezia else _VPN_HELPER
     if (not isinstance(argv, list) or not argv or argv[0] != helper or
@@ -479,7 +485,7 @@ def _request_owned_vpn_broker(argv: list[str], *, amnezia: bool = False) -> dict
             response.count(b"\n") != 1):
         raise ValueError("Invalid VPN broker response")
 
-    def unique_pairs(pairs):
+    def unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result = {}
         for key, value in pairs:
             if key in result:
@@ -526,7 +532,7 @@ def _request_owned_vpn_broker(argv: list[str], *, amnezia: bool = False) -> dict
     return {"state": "succeeded", "exit_code": 0, "output": output}
 
 
-def load_config(path: str) -> dict:
+def load_config(path: str) -> AgentConfig:
     config = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(config, dict):
         raise ValueError("Config must be a JSON object")
@@ -563,7 +569,7 @@ def load_config(path: str) -> dict:
     ca_file = config.get("ca_file")
     if ca_file is not None and (not isinstance(ca_file, str) or not ca_file.startswith("/")):
         raise ValueError("ca_file must be an absolute path")
-    return config
+    return cast(AgentConfig, config)
 
 
 def read_token(path: str) -> str:
@@ -580,12 +586,13 @@ def read_token(path: str) -> str:
 class _RejectRedirect(urllib.request.HTTPRedirectHandler):
     """Fail closed on every 30x response instead of replaying a bearer token."""
 
-    def redirect_request(self, request, fp, code, message, headers, new_url):
+    def redirect_request(self, request: urllib.request.Request, fp: IO[bytes], code: int,
+                         message: str, headers: Message, new_url: str) -> None:
         return None
 
 
 class HubClient:
-    def __init__(self, config: dict, token: str, opener=None):
+    def __init__(self, config: AgentConfig, token: str, opener: HubOpener | None = None) -> None:
         self.base = config["hub_url"].rstrip("/")
         self.server_id = config["server_id"]
         self.token = token
@@ -596,12 +603,13 @@ class HubClient:
         self._network_opener = urllib.request.build_opener(
             urllib.request.HTTPSHandler(context=self.context), _RejectRedirect())
         self.opener = opener or self._open_without_redirects
-        self._metric_details = frozenset()
+        self._metric_details: frozenset[str] = frozenset()
 
-    def _open_without_redirects(self, request, *, timeout, context):
-        return self._network_opener.open(request, timeout=timeout)
+    def _open_without_redirects(self, request: urllib.request.Request, *, timeout: float,
+                                context: ssl.SSLContext) -> HubResponse:
+        return cast(HubResponse, self._network_opener.open(request, timeout=timeout))
 
-    def request(self, method: str, path: str, payload: dict | None = None) -> dict:
+    def request(self, method: str, path: str, payload: Mapping[str, object] | None = None) -> dict[str, object]:
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload is not None else None
         request = urllib.request.Request(
             self.base + path,
@@ -610,18 +618,22 @@ class HubClient:
             method=method,
         )
         with self.opener(request, timeout=20, context=self.context) as response:
-            return json.load(response)
+            value: object = json.load(response)
+            if not isinstance(value, dict):
+                raise ValueError("Invalid Hub response")
+            return value
 
-    def push_metrics(self, data: dict):
+    def push_metrics(self, data: MetricSample) -> dict[str, object]:
         path = f"/api/v1/servers/{self.server_id}/metrics"
         details = data.get("details")
         selected = _OPTIONAL_METRIC_DETAILS & self._metric_details
-        wire = data
+        wire: Mapping[str, object] = data
         if isinstance(details, dict) and (_OPTIONAL_METRIC_DETAILS - selected) & details.keys():
             wire = {**data, "details": {key: value for key, value in details.items()
                                         if key not in _OPTIONAL_METRIC_DETAILS or key in selected}}
-        sent_legacy_extension = (isinstance(wire.get("details"), dict) and
-                                 bool(wire["details"].keys() & _LEGACY_RETRY_OMIT_DETAILS))
+        wire_details = wire.get("details")
+        sent_legacy_extension = (isinstance(wire_details, dict) and
+                                 bool(wire_details.keys() & _LEGACY_RETRY_OMIT_DETAILS))
         try:
             response = self.request("POST", path, wire)
         except urllib.error.HTTPError as error:
@@ -633,6 +645,7 @@ class HubClient:
             # upgrade, because partial inventory must remain distinguishable.
             error.close()
             self._metric_details = frozenset()
+            assert isinstance(details, dict)
             legacy = {**data, "details": {key: value for key, value in details.items()
                                            if key not in _LEGACY_RETRY_OMIT_DETAILS}}
             response = self.request("POST", path, legacy)
@@ -645,7 +658,7 @@ class HubClient:
             self._metric_details = frozenset()
         return response
 
-    def push_vpn_inventory(self, snapshot: dict) -> bool:
+    def push_vpn_inventory(self, snapshot: Mapping[str, object]) -> bool:
         """Refresh one per-server VPN summary; old Hubs safely lack this route."""
         try:
             response = self.request("POST", f"/api/v1/servers/{self.server_id}/vpn", snapshot)
@@ -656,10 +669,10 @@ class HubClient:
             return False
         return type(response) is dict and response.get("accepted") is True
 
-    def next_job(self) -> dict | None:
-        return self.request("GET", f"/api/v1/servers/{self.server_id}/jobs/next")["job"]
+    def next_job(self) -> CommandJob | None:
+        return cast(CommandJob | None, self.request("GET", f"/api/v1/servers/{self.server_id}/jobs/next")["job"])
 
-    def send_result(self, job_id: str, result: dict):
+    def send_result(self, job_id: str, result: JobResult) -> dict[str, object]:
         return self.request("POST", f"/api/v1/servers/{self.server_id}/jobs/{job_id}/result", result)
 
 
@@ -669,7 +682,7 @@ def _enable_subreaper() -> bool:
     try:
         # Linux PR_SET_CHILD_SUBREAPER: orphaned descendants are reparented to
         # this agent process, where the scanner can still identify them.
-        return ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
+        return bool(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0)
     except (AttributeError, OSError):
         return False
 
@@ -716,7 +729,7 @@ def _command_processes(root_pid: int, baseline: set[int], subreaper: bool,
     return descendants
 
 
-def _kill_observed(observed: dict[int, int]):
+def _kill_observed(observed: dict[int, int]) -> None:
     for pid, starttime in observed.items():
         current = _proc_snapshot_one(pid)
         if current == starttime:
@@ -734,7 +747,8 @@ def _proc_snapshot_one(pid: int) -> int | None:
         return None
 
 
-def _stop_processes(proc, observed: dict[int, int], baseline: set[int], subreaper: bool):
+def _stop_processes(proc: subprocess.Popen[bytes], observed: dict[int, int],
+                    baseline: set[int], subreaper: bool) -> None:
     observed.update(_command_processes(proc.pid, baseline, subreaper))
     _kill_observed(observed)
     try:
@@ -743,7 +757,7 @@ def _stop_processes(proc, observed: dict[int, int], baseline: set[int], subreape
         pass
 
 
-def _reap_children(wait_seconds: float = 0):
+def _reap_children(wait_seconds: float = 0) -> None:
     deadline = time.monotonic() + wait_seconds
     while True:
         # waitpid(-1) could steal a concurrently running check helper from its
@@ -766,7 +780,7 @@ def _reap_children(wait_seconds: float = 0):
 
 
 def run_command(command: str, timeout_seconds: int = 15, output_limit_bytes: int = 8192,
-                *, journal_units: tuple[str, ...] = (), argv_override: list[str] | None = None) -> dict:
+                *, journal_units: tuple[str, ...] = (), argv_override: list[str] | None = None) -> JobResult:
     if os.geteuid() == 0:
         raise PermissionError("Remote commands may not execute as root")
     if (not isinstance(command, str) or not command or "\x00" in command
@@ -792,6 +806,8 @@ def run_command(command: str, timeout_seconds: int = 15, output_limit_bytes: int
         start_new_session=True, close_fds=True,
     )
     selector = selectors.DefaultSelector()
+    if proc.stdout is None:
+        raise OSError("Command pipe unavailable")
     os.set_blocking(proc.stdout.fileno(), False)
     selector.register(proc.stdout, selectors.EVENT_READ)
     output = bytearray()
@@ -868,7 +884,8 @@ def run_command(command: str, timeout_seconds: int = 15, output_limit_bytes: int
     return {"state": state, "exit_code": proc.returncode, "output": decoded}
 
 
-def run_once(config: dict, client: HubClient, quiescence: AgentQuiescence | None = None):
+def run_once(config: AgentConfig, client: HubClient,
+             quiescence: AgentQuiescence | None = None) -> None:
     report = collect()
     allowed_journals = configured_units(config)
     if allowed_journals:
@@ -881,7 +898,7 @@ def run_once(config: dict, client: HubClient, quiescence: AgentQuiescence | None
                     "interfaces", "filesystems", "services", "processes", "swap"):
             if len(json.dumps(report["details"], ensure_ascii=False, separators=(",", ":")).encode()) <= 12000:
                 break
-            report["details"].pop(key, None)
+            cast(dict[str, object], report["details"]).pop(key, None)
     client.push_metrics(report)
     vpn_snapshot = read_vpn_inventory()
     if vpn_snapshot is not None:
@@ -911,7 +928,7 @@ def run_once(config: dict, client: HubClient, quiescence: AgentQuiescence | None
                 except ValueError:
                     # Report a bad broker request instead of leaving the fetched
                     # job indefinitely in Hub's delivered state.
-                    result = {"state": "failed", "exit_code": None,
+                    result: JobResult = {"state": "failed", "exit_code": None,
                               "output": ("Invalid VPN broker command" if _VPN_HELPER in job["command"]
                                          else "Journal access denied or invalid request" if _JOURNAL_MARKER in job["command"]
                                          else "Service control denied or invalid request" if _SERVICE_MARKER in job["command"]

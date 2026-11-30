@@ -17,10 +17,20 @@ import re
 import signal
 import stat
 from typing import Callable
+from typing import TypedDict
+from types import FrameType
+from collections.abc import Iterator, Mapping
 
-from .container_actions import ACTIONS, STATES, parameters
-from .container_collector import ContainerAPI, SOCKETS
+from .container_actions import ACTIONS, STATES, parameters as parameters
+from .container_collector import ContainerAPI, JSONGetter, SOCKETS
 from .containers import CONTAINER_ID
+from .results import ContainerActionResponse
+
+
+class PolicyEntry(TypedDict):
+    name: str
+    image_id: str
+    actions: frozenset[str]
 
 
 CONFIG = Path("/etc/sovagrid-container-actions")
@@ -34,7 +44,7 @@ MAX_CONTAINERS = 16
 MAX_SECONDS = 25
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
-def _unique(pairs):
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -59,7 +69,7 @@ def _protected_image(reference: str) -> bool:
     return any(protected_name(part.split(":", 1)[0].split("@", 1)[0]) for part in parts)
 
 
-def parse_policy(raw: bytes) -> dict[str, dict]:
+def parse_policy(raw: bytes) -> dict[str, PolicyEntry]:
     if not isinstance(raw, bytes) or not 1 <= len(raw) <= MAX_POLICY_BYTES:
         raise ValueError("Invalid container action policy")
     try:
@@ -71,7 +81,7 @@ def parse_policy(raw: bytes) -> dict[str, dict]:
             not isinstance(value["containers"], list) or
             not 1 <= len(value["containers"]) <= MAX_CONTAINERS):
         raise ValueError("Invalid container action policy")
-    policy = {}
+    policy: dict[str, PolicyEntry] = {}
     for item in value["containers"]:
         if not isinstance(item, dict) or set(item) != {"id", "name", "image_id", "actions"}:
             raise ValueError("Invalid container action policy")
@@ -111,7 +121,7 @@ def _private_file(path: Path, maximum: int) -> bytes:
         os.close(fd)
 
 
-def read_policy(policy: Path = POLICY, enabled: Path = ENABLE) -> dict[str, dict]:
+def read_policy(policy: Path = POLICY, enabled: Path = ENABLE) -> dict[str, PolicyEntry]:
     """A separate root marker is mandatory even for read-only status."""
     if _private_file(enabled, 8) != b"enabled\n":
         raise PermissionError("Container actions are disabled")
@@ -119,14 +129,14 @@ def read_policy(policy: Path = POLICY, enabled: Path = ENABLE) -> dict[str, dict
 
 
 @contextmanager
-def _deadline():
+def _deadline() -> Iterator[None]:
     previous = signal.getsignal(signal.SIGALRM)
     old_timer = signal.setitimer(signal.ITIMER_REAL, 0)
     if old_timer[0] > 0:
         signal.setitimer(signal.ITIMER_REAL, *old_timer)
         raise PermissionError("Container broker timer is already active")
 
-    def expired(_signum, _frame):
+    def expired(_signum: int, _frame: FrameType | None) -> None:
         raise TimeoutError("Container action timed out")
 
     signal.signal(signal.SIGALRM, expired)
@@ -144,7 +154,7 @@ def _socket(path: Path) -> None:
         raise PermissionError("Docker socket is unavailable")
 
 
-def _unsafe_resources(value: dict, host: dict) -> None:
+def _unsafe_resources(value: Mapping[str, object], host: Mapping[str, object]) -> None:
     """Do not operate containers sharing host files, devices or capabilities.
 
     A named volume can itself be backed by a host bind through a Docker volume
@@ -167,7 +177,7 @@ def _unsafe_resources(value: dict, host: dict) -> None:
         raise PermissionError("Container uses an unreviewed runtime")
 
 
-def _identity(value: object, ident: str, expected: dict) -> str:
+def _identity(value: object, ident: str, expected: PolicyEntry) -> str:
     """Inspect live identity without forwarding Engine fields to the caller."""
     if (not isinstance(value, dict) or value.get("Id") != ident or
             value.get("Name") != "/" + expected["name"] or
@@ -238,13 +248,14 @@ def _post(api: ContainerAPI, endpoint: str) -> int:
         return response.status
 
 
-def _result(action: str, ident: str, result: str, status: str | None) -> dict:
+def _result(action: str, ident: str, result: str, status: str | None) -> ContainerActionResponse:
     return {"action": action, "id": ident, "result": result, "state": status}
 
 
-def execute(action: str, ident: str, policy: dict[str, dict], *,
-            getter: Callable = ContainerAPI.get_json, poster: Callable = _post,
-            pre_action_check: Callable[[], bool] | None = None) -> dict:
+def execute(action: str, ident: str, policy: dict[str, PolicyEntry], *,
+            getter: JSONGetter = ContainerAPI.get_json,
+            poster: Callable[[ContainerAPI, str], int] = _post,
+            pre_action_check: Callable[[], bool] | None = None) -> ContainerActionResponse:
     """Never POST unless exact policy, inspect identity, and peer checks hold."""
     parameters(action, ident)
     entry = policy.get(ident)

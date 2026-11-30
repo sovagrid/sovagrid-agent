@@ -2,7 +2,6 @@
 # Copyright (C) 2026 Jigokuraku01
 import base64
 import json
-import os
 import shlex
 import tempfile
 import time

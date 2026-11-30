@@ -188,10 +188,19 @@ The ordinary service does not set trial environment variables. A future root upd
 
 The trial Agent sends `HELLO 1 <epoch>` and requires exact `READY 1 <epoch>`, then sends `PING 0` and requires `PONG 0` before constructing its Hub client. It repeats numbered challenges every two seconds and requires a reply within three seconds. EOF, wrong reply, lost root supervisor or a 900-second absolute trial lifetime terminates the process with status 70. During the trial it reports metrics only: it does not claim commands, terminal sessions, files or network checks. After a successful trial, the root updater must remove the drop-in and restart Agent in ordinary mode. The root-side update writer and rollback proof are still required before external-Agent live apply is enabled.
 
-## Test
+## Development checks
+
+The runtime supports Python 3.10 and later. Type checks cover the entire
+`sovagrid_agent` package in strict mode; Ruff also checks deployment helpers and
+tests. Static checks use one CI matrix job to avoid repeating the same work.
 
 ```sh
-python3 -m unittest discover -s tests -v
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+python -m mypy
+python -m ruff check .
+python -m unittest discover -s tests -v
 ```
 
 The tests parse synthetic procfs data, mock HTTPS requests, and exercise command time/output limits without contacting the internet.

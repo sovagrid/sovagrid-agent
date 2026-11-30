@@ -65,7 +65,8 @@ class ClockTests(unittest.TestCase):
         folder, root, run, _ = self.fixture(rtc="not-an-epoch\n", status="Timezone=UTC\nLocalRTC=no\nNTPSynchronized=no\n")
         try:
             self.assertIsNone(snapshot(sys_root=str(root), run=run, time_fn=lambda: 1000000)["rtc_offset_seconds"])
-            bad_run = lambda _argv, **_kwargs: SimpleNamespace(returncode=0, stdout="Timezone=UTC\n" * 200)
+            def bad_run(_argv, **_kwargs):
+                return SimpleNamespace(returncode=0, stdout="Timezone=UTC\n" * 200)
             self.assertIsNone(snapshot(sys_root=str(root), run=bad_run, time_fn=lambda: 1000000)["timezone"])
         finally:
             folder.cleanup()

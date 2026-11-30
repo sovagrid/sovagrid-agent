@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import stat
 import time
+from collections.abc import Mapping
+from typing import NoReturn
 
 
 SNAPSHOT = Path("/var/lib/sovagrid-vpn-inventory/status.json")
@@ -24,29 +26,30 @@ _AMNEZIA = ("name", "status", "configured_clients", "runtime_clients", "awg3_fie
             "api_enabled", "stats_enabled")
 
 
-def _fields(value: object, names: tuple[str, ...]) -> dict:
+def _fields(value: object, names: tuple[str, ...]) -> dict[str, object]:
     if type(value) is not dict:
         raise ValueError("Invalid VPN inventory row")
     return {key: value[key] for key in names if key in value}
 
 
-def _public_source(snapshot: dict) -> dict:
+def _public_source(snapshot: Mapping[str, object]) -> dict[str, object]:
     public = _fields(snapshot, _TOP_LEVEL)
     services = snapshot["services"]
-    if len(services) > 8:
+    if not isinstance(services, list) or len(services) > 8:
         raise ValueError("Too many VPN services")
-    public["services"] = []
+    service_rows: list[dict[str, object]] = []
+    public["services"] = service_rows
     for row in services:
         item = _fields(row, _SERVICE)
-        ports = row.get("published_ports", [])
+        ports = item.get("published_ports", [])
         if type(ports) is not list or len(ports) > 16:
             raise ValueError("Invalid VPN ports")
         item["published_ports"] = [_fields(port, _PORT) for port in ports]
-        public["services"].append(item)
+        service_rows.append(item)
     managed = snapshot.get("managed")
     if managed is not None:
         item = _fields(managed, ("source_status", "instances"))
-        instances = managed.get("instances", [])
+        instances = item.get("instances", [])
         if type(instances) is not list or len(instances) > 64:
             raise ValueError("Invalid managed VPN instances")
         item["instances"] = [_fields(row, _MANAGED) for row in instances]
@@ -54,7 +57,7 @@ def _public_source(snapshot: dict) -> dict:
     amnezia = snapshot.get("amnezia_details")
     if amnezia is not None:
         item = _fields(amnezia, ("schema_version", "collected_at", "source_status", "services"))
-        rows = amnezia.get("services", [])
+        rows = item.get("services", [])
         if type(rows) is not list or len(rows) > 3:
             raise ValueError("Invalid Amnezia details")
         item["services"] = [_fields(row, _AMNEZIA) for row in rows]
@@ -63,7 +66,7 @@ def _public_source(snapshot: dict) -> dict:
 
 
 def read_snapshot(path: Path = SNAPSHOT, *, now: int | None = None,
-                  owner: int = 0, group: int | None = None) -> dict | None:
+                  owner: int = 0, group: int | None = None) -> dict[str, object] | None:
     """Return only the fixed source schema; missing, stale or unsafe is unknown.
 
     The installed status timer owns the file. Agent only has group read access
@@ -99,14 +102,14 @@ def read_snapshot(path: Path = SNAPSHOT, *, now: int | None = None,
                 return None
         finally:
             os.close(fd)
-        def unique(pairs):
+        def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
             result = {}
             for key, value in pairs:
                 if key in result:
                     raise ValueError("duplicate key")
                 result[key] = value
             return result
-        def reject_constant(_value):
+        def reject_constant(_value: str) -> NoReturn:
             raise ValueError("Nonfinite VPN value")
         snapshot = json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
         if (type(snapshot) is not dict or type(snapshot.get("schema_version")) is not int or

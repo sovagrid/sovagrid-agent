@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 import re
 import socket
-from typing import Any
+from typing import cast
+
+from .results import JobResult, ServiceResponse
 
 
 MARKER = "/usr/local/bin/sovagrid-service-ctl"
@@ -39,7 +41,7 @@ def protected_mutation_unit(unit: str) -> bool:
             or "tunnel" in base)
 
 
-def unique_pairs(pairs: list[tuple[str, Any]]) -> dict:
+def unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     value = {}
     for key, item in pairs:
         if key in value:
@@ -70,7 +72,7 @@ def parse_command(command: str) -> tuple[str, str] | None:
     return action, unit
 
 
-def validate_response(value: Any, action: str, unit: str) -> dict:
+def validate_response(value: object, action: str, unit: str) -> ServiceResponse:
     validate_action_unit(action, unit)
     if (not isinstance(value, dict) or set(value) != RESPONSE_FIELDS or
             value["action"] != action or value["unit"] != unit or
@@ -84,8 +86,9 @@ def validate_response(value: Any, action: str, unit: str) -> dict:
     if value["result"] == "ok" and any(value[field] is None for field in
                                         ("load_state", "active_state", "sub_state")):
         raise ValueError("Incomplete service control response")
-    return {key: value[key] for key in ("action", "unit", "result", "load_state",
-                                        "active_state", "sub_state")}
+    # Every field and its type has been checked above. Keep the public projection.
+    return cast(ServiceResponse, {key: value[key] for key in
+                                 ("action", "unit", "result", "load_state", "active_state", "sub_state")})
 
 
 def _read_line(connection: socket.socket) -> bytes:
@@ -100,7 +103,7 @@ def _read_line(connection: socket.socket) -> bytes:
     return bytes(data)
 
 
-def request_broker(action: str, unit: str, socket_path: str = SOCKET_PATH) -> dict:
+def request_broker(action: str, unit: str, socket_path: str = SOCKET_PATH) -> ServiceResponse:
     """Ask the root broker over its Agent-only socket and validate its reply."""
     validate_action_unit(action, unit)
     request = json.dumps({"action": action, "unit": unit},
@@ -119,7 +122,7 @@ def request_broker(action: str, unit: str, socket_path: str = SOCKET_PATH) -> di
     return validate_response(value, action, unit)
 
 
-def job_result(value: dict, action: str, unit: str) -> dict:
+def job_result(value: object, action: str, unit: str) -> JobResult:
     """Project a bounded, typed broker reply into the existing Hub job schema."""
     public = validate_response(value, action, unit)
     result = public["result"]

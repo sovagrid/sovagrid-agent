@@ -11,15 +11,26 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import grp
-import http.client
 from pathlib import Path
 import signal
 import stat
 import time
+from collections.abc import Callable, Iterator
+from types import FrameType
+from typing import TypeGuard, TypedDict
 
-from .container_collector import ContainerAPI, SOCKETS
+from .container_collector import ContainerAPI, JSONGetter, SOCKETS
 from .container_logs import MAX_OUTPUT_BYTES, parameters, safe_text
-from .containers import read_snapshot
+from .containers import ContainerSnapshot, read_snapshot
+from .results import JobResult
+
+
+class LogConfig(TypedDict):
+    Tty: bool
+
+
+class LogIdentity(TypedDict):
+    Config: LogConfig
 
 
 MARKER = Path("/etc/sovagrid/.containers-managed-by-run-sh")
@@ -30,11 +41,11 @@ MAX_OPERATION_SECONDS = 7
 
 
 @contextmanager
-def _time_limit():
+def _time_limit() -> Iterator[None]:
     """Bound the complete single-threaded broker request, including trickling HTTP."""
     previous_handler = signal.getsignal(signal.SIGALRM)
 
-    def expired(_signum, _frame):
+    def expired(_signum: int, _frame: FrameType | None) -> None:
         raise TimeoutError("Container log broker deadline exceeded")
 
     signal.signal(signal.SIGALRM, expired)
@@ -64,7 +75,7 @@ def _socket(path: Path) -> None:
 
 
 def _inventory(engine: str, ident: str, *, now: int | None = None,
-               snapshot: dict | None = None) -> None:
+               snapshot: ContainerSnapshot | None = None) -> None:
     now = int(time.time()) if now is None else now
     if snapshot is None:
         snapshot = read_snapshot(group_gid=grp.getgrnam("sovagrid").gr_gid, now=now)
@@ -78,7 +89,7 @@ def _inventory(engine: str, ident: str, *, now: int | None = None,
         raise PermissionError("Container is not in the complete managed inventory")
 
 
-def _identity(value: object, ident: str) -> bool:
+def _identity(value: object, ident: str) -> TypeGuard[LogIdentity]:
     if not isinstance(value, dict) or value.get("Id") != ident:
         return False
     config = value.get("Config")
@@ -134,9 +145,10 @@ def _decode(raw: bytes, *, tty: bool) -> str:
     return text
 
 
-def execute(engine: str, ident: str, lines: int, *, snapshot: dict | None = None,
-            getter=ContainerAPI.get_json, logs_getter=_raw_logs, marker: Path = MARKER,
-            now: int | None = None) -> dict:
+def execute(engine: str, ident: str, lines: int, *, snapshot: ContainerSnapshot | None = None,
+            getter: JSONGetter = ContainerAPI.get_json,
+            logs_getter: Callable[[ContainerAPI, str, int], bytes] = _raw_logs,
+            marker: Path = MARKER, now: int | None = None) -> JobResult:
     parameters(engine, ident, lines)
     with _time_limit():
         _enabled(marker)

@@ -15,18 +15,33 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Mapping
+from typing import ContextManager, Protocol, TypedDict, cast
 
 from .agent import HubClient
+from .client_types import AgentConfig
 from . import children
 from .check_probe import (MAX_INPUT, _integer, canonical_uuid, http_target, result, unique_object,
-                          validate_definition, validate_result)
+                          validate_definition, validate_result, CheckDefinition, CheckResult)
+
+
+class CheckLease(TypedDict):
+    id: str
+    check_id: str
+    config_revision: int
+    expires_at: int
+    check: CheckDefinition
+
+
+class CheckQuiescence(Protocol):
+    def operation(self, kind: str, *, block: bool = True) -> ContextManager[bool]: ...
 
 MAX_OUTPUT = 4096
 _PROCESS_SLOTS = threading.BoundedSemaphore(2)
 _LEASE_FIELDS = {"id", "check_id", "config_revision", "expires_at", "check"}
 
 
-def validate_lease(response):
+def validate_lease(response: object) -> CheckLease | None:
     if not isinstance(response, dict) or set(response) != {"lease"}:
         raise ValueError("Invalid claim")
     lease = response["lease"]
@@ -47,12 +62,13 @@ def validate_lease(response):
             # rejects expired leases transactionally when a result arrives.
             or not now - 300 <= lease["expires_at"] <= now + 390):
         raise ValueError("Invalid lease metadata")
-    return dict(lease, check=check)
+    return cast(CheckLease, dict(lease, check=check))
 
 
 class ChecksHubClient(HubClient):
     """Dedicated opener, short network waits, and a hard response-body cap."""
-    def request(self, method, path, payload=None):
+    def request(self, method: str, path: str,
+                payload: Mapping[str, object] | None = None) -> dict[str, object]:
         data = json.dumps(payload, separators=(",", ":")).encode() if payload is not None else None
         request = urllib.request.Request(self.base + path, data=data, method=method,
                                         headers={"Authorization": f"Bearer {self.token}",
@@ -61,24 +77,27 @@ class ChecksHubClient(HubClient):
             raw = response.read(MAX_INPUT + 1)
         if len(raw) > MAX_INPUT:
             raise ValueError("Response limit")
-        return json.loads(raw, object_pairs_hook=unique_object)
+        value: object = json.loads(raw, object_pairs_hook=unique_object)
+        if not isinstance(value, dict):
+            raise ValueError("Invalid checks response")
+        return value
 
-    def claim(self):
+    def claim(self) -> CheckLease | None:
         return validate_lease(self.request("POST", f"/api/v1/servers/{self.server_id}/checks/claim", {"protocol": 1}))
 
-    def send_check_result(self, lease, value):
+    def send_check_result(self, lease: CheckLease, value: CheckResult) -> dict[str, object]:
         value = validate_result(value, lease["check"]["kind"])
         payload = dict(value, lease_id=lease["id"], config_revision=lease["config_revision"])
         return self.request("POST", f"/api/v1/servers/{self.server_id}/checks/{lease['check_id']}/result", payload)
 
 
 class ProbeRunner:
-    def __init__(self):
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._process = None
+        self._process: subprocess.Popen[bytes] | None = None
         self._closed = False
 
-    def cancel(self):
+    def cancel(self) -> None:
         with self._lock:
             self._closed = True
             if self._process is not None and self._process.poll() is None:
@@ -87,7 +106,7 @@ class ProbeRunner:
                 except ProcessLookupError:
                     pass
 
-    def run(self, definition, stop=None):
+    def run(self, definition: object, stop: threading.Event | None = None) -> CheckResult | None:
         definition = validate_definition(definition)
         if not definition["enabled"]:
             raise ValueError("Disabled check")
@@ -124,6 +143,8 @@ class ProbeRunner:
                 cancelled = self._closed or stop.is_set()
             if cancelled:
                 return None
+            if proc.stdin is None or proc.stdout is None:
+                raise OSError("Probe pipe unavailable")
             # <=4 KiB fits an empty pipe without waiting for the child reader.
             proc.stdin.write(public)
             proc.stdin.close()
@@ -207,8 +228,10 @@ class ProbeRunner:
 
 class CheckWorkers:
     """A fixed pair: no per-lease threads, queue, shell or metrics changes."""
-    def __init__(self, config, token, *, client_factory=ChecksHubClient, runner_factory=ProbeRunner,
-                 quiescence=None):
+    def __init__(self, config: AgentConfig, token: str, *,
+                 client_factory: Callable[[AgentConfig, str], ChecksHubClient] = ChecksHubClient,
+                 runner_factory: Callable[[], ProbeRunner] = ProbeRunner,
+                 quiescence: CheckQuiescence | None = None) -> None:
         self.stop_event = threading.Event()
         self.quiescence = quiescence
         self.clients = [client_factory(config, token) for _ in range(2)]
@@ -217,12 +240,12 @@ class CheckWorkers:
                                          name=f"sovagrid-check-{i + 1}")
                         for i, (client, runner) in enumerate(zip(self.clients, self.runners))]
 
-    def start(self):
+    def start(self) -> CheckWorkers:
         for thread in self.threads:
             thread.start()
         return self
 
-    def stop(self):
+    def stop(self) -> None:
         self.stop_event.set()
         for runner in self.runners:
             runner.cancel()
@@ -230,7 +253,7 @@ class CheckWorkers:
             if thread.ident is not None:
                 thread.join(timeout=6)
 
-    def _loop(self, client, runner):
+    def _loop(self, client: ChecksHubClient, runner: ProbeRunner) -> None:
         failures = 0
         while not self.stop_event.is_set():
             delay = 15

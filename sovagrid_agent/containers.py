@@ -12,6 +12,32 @@ import re
 import stat
 import time
 from pathlib import Path
+from typing import Literal, TypedDict, cast, overload
+
+
+class ContainerInfo(TypedDict):
+    id: str
+    name: str
+    image: str
+    state: str
+    health: str | None
+    restarts: int | None
+    cpu_percent: float | None
+    memory_bytes: int | None
+
+
+class EngineSnapshot(TypedDict):
+    engine: str
+    source_status: str
+    reason: str | None
+    truncated: bool
+    containers: list[ContainerInfo]
+
+
+class ContainerSnapshot(TypedDict):
+    version: int
+    collected_at: int
+    engines: list[EngineSnapshot]
 
 SNAPSHOT = Path("/var/lib/sovagrid-containers/snapshot.json")
 LOCAL_SNAPSHOT = Path("/var/lib/sovagrid-containers-local/snapshot.json")
@@ -23,7 +49,15 @@ HEALTH = (None, "starting", "healthy", "unhealthy")
 REASONS = (None, "no_socket", "no_access", "error")
 
 
-def _number(value, *, maximum: int, integer: bool = False):
+@overload
+def _number(value: object, *, maximum: int, integer: Literal[True]) -> int: ...
+
+
+@overload
+def _number(value: object, *, maximum: int, integer: bool = False) -> int | float: ...
+
+
+def _number(value: object, *, maximum: int, integer: bool = False) -> int | float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= maximum:
         raise ValueError("invalid container number")
     if integer and (type(value) is not int):
@@ -31,7 +65,7 @@ def _number(value, *, maximum: int, integer: bool = False):
     return value
 
 
-def validate_snapshot(value: object) -> dict:
+def validate_snapshot(value: object) -> ContainerSnapshot:
     """Discard arbitrary Engine response keys; only this allowlist leaves the host."""
     if not isinstance(value, dict) or set(value) != {"version", "collected_at", "engines"}:
         raise ValueError("invalid container snapshot")
@@ -43,7 +77,7 @@ def validate_snapshot(value: object) -> dict:
     engines = value["engines"]
     if not isinstance(engines, list) or len(engines) != 2:
         raise ValueError("invalid container engines")
-    clean_engines = []
+    clean_engines: list[EngineSnapshot] = []
     for expected, engine in zip(("docker", "podman"), engines):
         if not isinstance(engine, dict) or set(engine) != {"engine", "source_status", "reason", "truncated", "containers"}:
             raise ValueError("invalid container engine")
@@ -54,7 +88,7 @@ def validate_snapshot(value: object) -> dict:
                 (engine["source_status"] == "ok") != (engine["reason"] is None) or
                 (engine["source_status"] == "unavailable" and (engine["containers"] or engine["truncated"]))):
             raise ValueError("invalid container engine fields")
-        clean_items = []
+        clean_items: list[ContainerInfo] = []
         seen = set()
         for item in engine["containers"]:
             if not isinstance(item, dict) or set(item) != {"id", "name", "image", "state", "health", "restarts", "cpu_percent", "memory_bytes"}:
@@ -71,16 +105,17 @@ def validate_snapshot(value: object) -> dict:
                                              ("memory_bytes", 2**63 - 1, True)):
                 if item[field] is not None:
                     _number(item[field], maximum=maximum, integer=integer)
-            clean_items.append({key: item[key] for key in ("id", "name", "image", "state", "health", "restarts", "cpu_percent", "memory_bytes")})
+            clean_items.append(cast(ContainerInfo, {key: item[key] for key in
+                              ("id", "name", "image", "state", "health", "restarts", "cpu_percent", "memory_bytes")}))
         clean_engines.append({"engine": expected, "source_status": engine["source_status"], "reason": engine["reason"],
                               "truncated": engine["truncated"], "containers": clean_items})
-    clean = {"version": 1, "collected_at": collected_at, "engines": clean_engines}
+    clean: ContainerSnapshot = {"version": 1, "collected_at": collected_at, "engines": clean_engines}
     if len(json.dumps(clean, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MAX_SNAPSHOT_BYTES:
         raise ValueError("container snapshot too large")
     return clean
 
 
-def _unique_pairs(pairs):
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
@@ -90,7 +125,7 @@ def _unique_pairs(pairs):
 
 
 def read_snapshot(path: Path = SNAPSHOT, *, owner_uid: int = 0,
-                  group_gid: int | None = None, now: int | None = None) -> dict | None:
+                  group_gid: int | None = None, now: int | None = None) -> ContainerSnapshot | None:
     """Read only a root-written, group-readable regular file without following links."""
     if group_gid is None:
         group_gid = os.getgid()
@@ -117,7 +152,7 @@ def read_snapshot(path: Path = SNAPSHOT, *, owner_uid: int = 0,
         return None
 
 
-def read_agent_snapshot() -> dict | None:
+def read_agent_snapshot() -> ContainerSnapshot | None:
     """Select one fixed private snapshot by the Agent's exact service identity.
 
     A supplementary group, writable config field, or caller-supplied path can

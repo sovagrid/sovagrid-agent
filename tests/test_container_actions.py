@@ -64,8 +64,12 @@ class ContainerActionTests(unittest.TestCase):
     def test_status_is_read_only_and_mutations_use_fixed_endpoints(self):
         with mock.patch.object(action, "_socket"):
             called = []
-            getter = lambda _path, endpoint, **kw: (called.append(("get", endpoint)), inspected())[1]
-            poster = lambda _path, endpoint: (called.append(("post", endpoint)), 204)[1]
+            def getter(_path, endpoint, **kw):
+                called.append(("get", endpoint))
+                return inspected()
+            def poster(_path, endpoint):
+                called.append(("post", endpoint))
+                return 204
             result = action.execute("status", IDENT, self.policy, getter=getter, poster=poster)
             self.assertEqual(result, {"action": "status", "id": IDENT,
                                       "result": "ok", "state": "running"})
@@ -76,8 +80,12 @@ class ContainerActionTests(unittest.TestCase):
                     ("restart", "running", "running", "restart?t=10")):
                 calls = []
                 inspections = iter((inspected(before), inspected(after)))
-                getter = lambda _path, endpoint, **kw: (calls.append(("get", endpoint)), next(inspections))[1]
-                poster = lambda _path, endpoint: (calls.append(("post", endpoint)), 204)[1]
+                def getter(_path, endpoint, **kw):
+                    calls.append(("get", endpoint))
+                    return next(inspections)
+                def poster(_path, endpoint):
+                    calls.append(("post", endpoint))
+                    return 204
                 result = action.execute(verb, IDENT, self.policy, getter=getter,
                                         poster=poster, pre_action_check=lambda: True)
                 self.assertEqual(result["result"], "ok")
@@ -215,7 +223,8 @@ class ContainerActionTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         service_broker._request(server)
             finally:
-                server.close(); client.close()
+                server.close()
+                client.close()
         server, client = socket.socketpair()
         try:
             client.sendall(request)
