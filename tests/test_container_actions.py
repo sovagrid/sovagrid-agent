@@ -263,7 +263,12 @@ class ContainerActionTests(unittest.TestCase):
                  mock.patch.object(service_broker, "read_container_action_policy") as policy_read, \
                  mock.patch.object(service_broker, "execute_container_action") as execute:
                 service_broker.handle_connection(server, 1000, "sovagrid-agent.service")
-                self.assertEqual(client.recv(1024), b"")
+                try:
+                    reply = client.recv(1024)
+                except ConnectionResetError:
+                    # Linux can reset a socket closed with an unread request.
+                    reply = b""
+                self.assertEqual(reply, b"")
                 policy_read.assert_not_called()
                 execute.assert_not_called()
         finally:

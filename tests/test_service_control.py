@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess
 import sys
@@ -308,19 +309,34 @@ class ServiceControlTests(unittest.TestCase):
                 listener.bind(path)
                 listener.listen(1)
                 listener.settimeout(3)
-                code = ("import socket,sys; s=socket.socket(socket.AF_UNIX); "
-                        "s.settimeout(3); s.connect(sys.argv[1]); "
-                        "s.sendall(b'{\"action\":\"restart\",\"unit\":\"nginx.service\"}\\n'); "
-                        "sys.stdout.buffer.write(s.recv(1024))")
+                code = r"""
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(3)
+    client.connect(sys.argv[1])
+    client.sendall(b'{"action":"restart","unit":"nginx.service"}\n')
+    print("request sent", flush=True)
+    try:
+        reply = client.recv(1024)
+    except ConnectionResetError:
+        reply = b""
+    sys.stdout.buffer.write(reply)
+"""
                 child = subprocess.Popen([sys.executable, "-c", code, path],
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 try:
+                    ready, _, _ = select.select([child.stdout], [], [], 3)
+                    self.assertTrue(ready, "Child did not send its request")
+                    self.assertEqual(child.stdout.readline(), b"request sent\n")
                     connection, _ = listener.accept()
-                    self.assertEqual(broker._peer_identity(connection), (child.pid, os.getuid()))
-                    with mock.patch.object(broker, "_main_pid", return_value=os.getpid()), mock.patch.object(
-                            broker, "read_policy") as policy, mock.patch.object(
-                            broker, "execute") as execute:
-                        broker.handle_connection(connection, os.getuid(), "sovagrid-agent.service")
+                    with connection:
+                        self.assertEqual(broker._peer_identity(connection), (child.pid, os.getuid()))
+                        with mock.patch.object(broker, "_main_pid", return_value=os.getpid()), mock.patch.object(
+                                broker, "read_policy") as policy, mock.patch.object(
+                                broker, "execute") as execute:
+                            broker.handle_connection(connection, os.getuid(), "sovagrid-agent.service")
                     out, err = child.communicate(timeout=4)
                     self.assertEqual((child.returncode, out, err), (0, b"", b""))
                     policy.assert_not_called()
