@@ -169,7 +169,7 @@ def _quiesce_peer_uid(connection: socket.socket) -> int:
     if sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"):
         return -1
     raw = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    return struct.unpack("3i", raw)[1]
+    return cast(int, struct.unpack("3i", raw)[1])
 
 
 def _quiesce_line(connection: socket.socket, deadline: float) -> bytes:
