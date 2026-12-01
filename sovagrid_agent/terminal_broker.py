@@ -40,6 +40,14 @@ PROFILES = {
 }
 
 
+def _configured_shell() -> str:
+    """Use only the broker service's host-controlled executable selection."""
+    shell = os.environ.get("SOVAGRID_TERMINAL_SHELL", "/bin/bash")
+    if not os.path.isabs(shell) or not os.path.isfile(shell) or not os.access(shell, os.X_OK):
+        raise ValueError("SOVAGRID_TERMINAL_SHELL must be an absolute executable file")
+    return shell
+
+
 def _request(conn: socket.socket) -> tuple[int, int]:
     conn.settimeout(5)
     data = bytearray()
@@ -196,6 +204,7 @@ def handle_connection(conn: socket.socket, expected_uid: int, shell_uid: int,
     observed = {}
     reaped = False
     try:
+        shell = _configured_shell()
         if sys.platform == "linux" and not _enable_subreaper():
             raise RuntimeError("PTY handler cannot track descendants")
         pid, master = os.forkpty()
@@ -208,9 +217,9 @@ def handle_connection(conn: socket.socket, expected_uid: int, shell_uid: int,
                 stage = "chdir"
                 os.chdir(shell_home)
                 stage = "exec"
-                os.execve("/bin/bash", ["/bin/bash", "--noprofile", "--norc", "-i"],
+                os.execve(shell, [shell, "-i"],
                           {"HOME": shell_home, "USER": shell_name,
-                           "LOGNAME": shell_name, "SHELL": "/bin/bash",
+                           "LOGNAME": shell_name, "SHELL": shell,
                            "TERM": "xterm-256color", "PATH": "/usr/local/bin:/usr/bin:/bin",
                            "LANG": "C.UTF-8"})
             except Exception as exc:

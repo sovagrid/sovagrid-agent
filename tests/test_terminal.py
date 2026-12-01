@@ -7,6 +7,7 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import sys
@@ -17,12 +18,30 @@ from unittest import mock
 
 from sovagrid_agent.terminal import _control_loop, _decoded, _encoded, terminal_loop
 from sovagrid_agent.terminal_broker import (LOCAL_SOCKET_PATH, PROFILES, SOCKET_PATH,
-                                           _descendants, _drop, _process_starttime,
+                                           _configured_shell, _descendants, _drop, _process_starttime,
                                            _request, handle_connection)
 from sovagrid_agent.agent import load_config
 
 
 class TerminalTests(unittest.TestCase):
+    def test_shell_selection_defaults_to_bash_and_accepts_another_executable(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(_configured_shell(), "/bin/bash")
+        with mock.patch.dict(os.environ, {"SOVAGRID_TERMINAL_SHELL": "/bin/sh"}):
+            self.assertEqual(_configured_shell(), "/bin/sh")
+
+    def test_invalid_shell_selection_never_falls_back_to_bash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            nonexecutable = os.path.join(directory, "shell")
+            with open(nonexecutable, "w", encoding="utf-8") as output:
+                output.write("#!/bin/sh\n")
+            for value in ("", "bash", "/bin/bash -i", directory, nonexecutable,
+                          os.path.join(directory, "missing-shell")):
+                with self.subTest(value=value), mock.patch.dict(
+                        os.environ, {"SOVAGRID_TERMINAL_SHELL": value}):
+                    with self.assertRaisesRegex(ValueError, "SOVAGRID_TERMINAL_SHELL"):
+                        _configured_shell()
+
     def test_local_terminal_only_uses_the_explicit_policy(self):
         config = {"allow_remote_commands": False, "allow_interactive_terminal": True}
         client = mock.Mock(server_id="server-a")
@@ -159,6 +178,71 @@ class TerminalTests(unittest.TestCase):
                 waited, status = os.waitpid(pid, 0)
                 self.assertEqual(waited, pid)
                 self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "forkpty"), "Linux PTY required")
+    def test_interactive_shell_reads_its_config_and_preserves_session_state(self):
+        shells = [(None, ".bashrc"), ("/bin/sh", None)]
+        zsh = shutil.which("zsh")
+        if zsh is not None:
+            shells.append((zsh, ".zshrc"))
+        for shell, rc_name in shells:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as home:
+                if rc_name is not None:
+                    with open(os.path.join(home, rc_name), "w", encoding="utf-8") as output:
+                        output.write("export SOVAGRID_RC_TEST=loaded\n")
+                left, right = socket.socketpair()
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    if shell is not None:
+                        os.environ["SOVAGRID_TERMINAL_SHELL"] = shell
+                    pid = os.fork()
+                    if pid == 0:
+                        left.close()
+                        with mock.patch("sovagrid_agent.terminal_broker._peer_uid", return_value=os.getuid()):
+                            try:
+                                handle_connection(right, os.getuid(), os.getuid(), os.getgid(), home)
+                            except Exception:
+                                os._exit(2)
+                        os._exit(0)
+                right.close()
+                master = None
+                try:
+                    left.sendall(b'{"cols":80,"rows":24}\n')
+                    response, ancillary, _, _ = left.recvmsg(16, socket.CMSG_SPACE(4))
+                    self.assertEqual(response, b"OK\n")
+                    descriptors = array.array("i")
+                    for level, kind, data in ancillary:
+                        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                            descriptors.frombytes(data[:4])
+                    self.assertEqual(len(descriptors), 1)
+                    master = descriptors[0]
+                    os.write(master, b'printf "__SG_RC_%s__\\n" "$SOVAGRID_RC_TEST"; '
+                             b'cd /tmp; export SOVAGRID_SESSION_TEST=kept\n')
+                    os.write(master, b'printf "__SG_STATE_%s_%s__\\n" "$SOVAGRID_SESSION_TEST" "$PWD"; '
+                             b'printf "__SG_SHELL_%s__\\n" "$SHELL"; exit\n')
+                    found = bytearray()
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        readable, _, _ = select.select([master], [], [], 0.2)
+                        if not readable:
+                            continue
+                        try:
+                            chunk = os.read(master, 4096)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        found.extend(chunk)
+                    self.assertIn(b"__SG_STATE_kept_/tmp__", found)
+                    self.assertIn(f"__SG_SHELL_{shell or '/bin/bash'}__".encode(), found)
+                    if rc_name is not None:
+                        self.assertIn(b"__SG_RC_loaded__", found)
+                finally:
+                    if master is not None:
+                        os.close(master)
+                    left.close()
+                    waited, status = os.waitpid(pid, 0)
+                    self.assertEqual(waited, pid)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 0)
 
     def test_control_loop_checks_order_and_writes_bytes(self):
         master, slave = os.openpty()
