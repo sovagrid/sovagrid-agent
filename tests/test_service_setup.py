@@ -103,10 +103,13 @@ class SetupTests(unittest.TestCase):
         code = code_parent / "sovagrid-agent"
         local_code = code_parent / "sovagrid-agent-local"
         for target in (code, local_code):
+            target.mkdir(mode=0o755)
             package = target / "sovagrid_agent"
-            package.mkdir(parents=True, mode=0o755)
+            package.mkdir(mode=0o755)
             for name in ("__init__.py", "service_broker.py", "service_control.py"):
-                (package / name).write_text("# root-owned package placeholder\n")
+                source = package / name
+                source.write_text("# root-owned package placeholder\n")
+                source.chmod(0o644)
         local_etc = root / "sovagrid-local"
         local_etc.mkdir(mode=0o750)
         local_config = local_etc / "agent.json"
